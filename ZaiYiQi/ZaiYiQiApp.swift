@@ -1008,7 +1008,7 @@ extension DeviceState {
         UserDefaults.standard.set(ring.at, forKey: "lastRingAt")
         for i in 0..<6 {
             DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.2) {
-                AudioServicesPlaySystemSound(1005)
+                AudioServicesPlaySystemSound(SystemSoundID(1005))
                 AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
             }
         }
@@ -1017,7 +1017,8 @@ extension DeviceState {
         content.body = "点开佘看看"
         content.sound = .default
         UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: "ring-\(Int(ring.at))", content: content, trigger: nil))
+            UNNotificationRequest(identifier: "ring-\(Int(ring.at))", content: content, trigger: nil),
+            withCompletionHandler: nil)
     }
     func ringPhone(toId: Int) async -> Bool {
         struct R: Decodable { var ok: Bool }
@@ -1246,7 +1247,12 @@ extension DeviceState {
         guard let loc = location, let p = partner?.presence,
               let lat = p.lat, let lon = p.lon else { return nil }
         let d = loc.distance(from: CLLocation(latitude: lat, longitude: lon))
-        return d < 1000 ? "相距 \(Int(d)) 米" : String(format: "相距 %.1f 公里", d / 1000)
+        var text = d < 1000 ? "相距 \(Int(d)) 米" : String(format: "相距 %.1f 公里", d / 1000)
+        if let at = p.updatedAt {
+            let mins = Int(Date().timeIntervalSince1970 - at / 1000) / 60
+            if mins >= 5 { text += " · 对方位置\(mins)分钟前" }
+        }
+        return text
     }
     var partnerHomeText: String {
         guard let p = partner?.presence, let lat = p.lat, let lon = p.lon,
@@ -1623,7 +1629,7 @@ struct MapPage: View {
         if device.displayStatus != "无" { parts.append(device.displayStatus) }
         return parts.isEmpty ? "定位中" : parts.joined(separator: " · ")
     }
-    var batteryText: String { device.battery.map { "\($0)%" } ?? "—" }
+    var batteryText: String { device.battery.map { "约\($0)%" } ?? "—" }
     var stepsText: String { device.stepsToday.map { "\($0) 步" } ?? "暂无" }
 
     var sheet: some View {
