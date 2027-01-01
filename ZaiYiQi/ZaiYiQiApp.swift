@@ -1239,7 +1239,6 @@ struct MapPage: View {
                     VStack(alignment: .trailing) {
                         Text(batteryText).font(.title2.bold()).foregroundColor(pink)
                         Text(device.charging ? "我的电量 · 充电中" : "我的电量")
-                            .font(.caption).foregroundColor(.secondary)
                     }
                 }
             }
@@ -1376,8 +1375,6 @@ struct FeedPage: View {
                         }
                     } else {
                         DateStrip(selected: $day)
-                        Text("本机自记：解锁、锁屏、打开佘、充电、到达。软件被系统关掉期间的锁屏/解锁记不到，不会补编。")
-                            .font(.caption).foregroundColor(.secondary)
                         if dayEvents.isEmpty {
                             EmptyState(icon: "clock", text: "这天暂无记录")
                         }
@@ -1394,7 +1391,6 @@ struct FeedPage: View {
                                 }
                                 Spacer()
                                 Text(timeText(e.date))
-                                    .font(.caption).foregroundColor(.secondary)
                             }
                             .padding(14).background(.white).clipShape(RoundedRectangle(cornerRadius: 20))
                         }
@@ -1438,8 +1434,6 @@ struct ReportPage: View {
                                 infoCard("对方打开佘次数",
                                          "\(device.openAppCount(events: device.partnerEvents, on: Date())) 次")
                             }
-                            Text("iOS 不给真实屏幕时长和其他软件打开记录，亮屏时长按对方锁屏/解锁估算。")
-                                .font(.caption).foregroundColor(.secondary)
                         } else {
                             NotBoundView(what: "报告")
                         }
@@ -1457,12 +1451,6 @@ struct ReportPage: View {
                                      device.screenEstimateText(events: device.events, on: day))
                             infoCard("打开佘次数",
                                      "\(device.openAppCount(events: device.events, on: day)) 次")
-                        }
-                        Text("iOS 不给真实屏幕时长和其他软件打开记录。亮屏时长是按锁屏/解锁记录估算的，打开佘是真实记录。")
-                            .font(.caption).foregroundColor(.secondary)
-                        if daySleep == nil {
-                            Text("睡眠暂无：在健康 App 里授权佘读取睡眠后，这里显示真实时长")
-                                .font(.caption).foregroundColor(.secondary)
                         }
                         Text("敏感记录").font(.headline)
                         row("定位权限", authText)
@@ -1855,8 +1843,6 @@ struct AccountPage: View {
                         Text("我的佘号"); Spacer()
                         Text(account.code).font(.headline).foregroundColor(pink)
                     }
-                    Text("把佘号告诉对方，对方加好友时填这个号")
-                        .font(.caption).foregroundColor(.secondary)
                 }
                 Section {
                     Button("退出登录", role: .destructive) { device.logout() }
@@ -1883,10 +1869,6 @@ struct AccountPage: View {
                     if let errorText = errorText {
                         Text(errorText).foregroundColor(.red).font(.subheadline)
                     }
-                } footer: {
-                    Text(mode == "注册"
-                         ? "注册好会给你一个佘号，记好佘号和密码，换手机登录用"
-                         : "用注册时的佘号和密码登录")
                 }
             }
         }
@@ -1919,8 +1901,6 @@ struct BindPage: View {
                         Label("先注册 / 登录账号", systemImage: "person.crop.circle.badge.plus")
                             .font(.headline)
                     }
-                    Text("两个人都要注册账号、互加好友，才能绑定情侣")
-                        .font(.caption).foregroundColor(.secondary)
                 }
             } else if let partner = device.partner {
                 Section("已绑定") {
@@ -1946,7 +1926,6 @@ struct BindPage: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(c.name).font(.headline)
                                     Text(c.incoming ? "想和你绑定情侣" : "已发出，等对方确认")
-                                        .font(.caption).foregroundColor(.secondary)
                                 }
                                 Spacer()
                                 if c.incoming {
@@ -2022,8 +2001,6 @@ struct AddFriendPage: View {
                     TextField("填对方的佘号", text: $code)
                         .textInputAutocapitalization(.characters)
                     if let account = device.account {
-                        Text("我的佘号是 \(account.code)，把这个号告诉对方")
-                            .font(.caption).foregroundColor(.secondary)
                     }
                 }
                 Section {
@@ -2033,8 +2010,6 @@ struct AddFriendPage: View {
                     if let errorText = errorText {
                         Text(errorText).foregroundColor(.red).font(.subheadline)
                     }
-                } footer: {
-                    Text("对方也要装佘并注册。对方同意后，你们就是好友，再从好友里选她绑定情侣。")
                 }
             }
         }
@@ -2068,8 +2043,6 @@ struct BindConfirmPage: View {
                     Text(String(friend.name.prefix(1))).font(.title3.bold()).foregroundColor(.white) }
             }
             Text("和\(friend.name)绑定情侣").font(.title2.bold())
-            Text("绑定后能互看位置、电量、亮屏锁屏、动态和报告，聊天置顶。对方确认后才算绑定成功。")
-                .multilineTextAlignment(.center).foregroundColor(.secondary)
             if let errorText = errorText {
                 Text(errorText).foregroundColor(.red).font(.subheadline)
             }
@@ -2137,8 +2110,6 @@ struct TrackPage: View {
                     let places = device.visitedPlaces(on: day)
                     Text(places.isEmpty ? "暂无记录" : places.joined(separator: " \u{2192} "))
                         .foregroundColor(.secondary)
-                    Text("轨迹只记在这台手机上，保留最近 30 天")
-                        .font(.caption).foregroundColor(.secondary)
                 }
                 .padding(16)
             }
@@ -2248,9 +2219,6 @@ struct VoicePage: View {
     @State private var showBindPage = false
     var body: some View {
         VStack(spacing: 16) {
-            Text("还没绑定对方，语音先录好保存在这台手机，绑定后才能发给对方")
-                .font(.caption).foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
             if store.memos.isEmpty {
                 Spacer()
                 EmptyState(icon: "mic.slash", text: "暂无语音，点下面按钮录一条")
@@ -2317,9 +2285,6 @@ struct SharedListPage: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Text("还没绑定对方，清单先保存在这台手机，绑定后两个人同步")
-                    .font(.caption).foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
                 Picker("类型", selection: $kind) {
                     Text("要买").tag("要买")
                     Text("要做").tag("要做")
@@ -2521,8 +2486,6 @@ struct SettingsPage: View {
                         Text("开车中").tag("开车中")
                     }.pickerStyle(.segmented)
                     if device.isDriving {
-                        Text("正在开车，状态自动显示开车中")
-                            .font(.caption).foregroundColor(.secondary)
                     }
                 }
                 Section("好友与隐身") {
@@ -2546,8 +2509,6 @@ struct SettingsPage: View {
                     Button(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动") {
                         toggleLiveActivity()
                     }
-                    Text("桌面小组件：长按桌面添加「佘」小组件，看位置和电量")
-                        .font(.caption).foregroundColor(.secondary)
                     NavigationLink("屏幕共享") { BindPage(device: device) }
                     NavigationLink("一起听歌") { BindPage(device: device) }
                 }
