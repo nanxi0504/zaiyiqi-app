@@ -522,6 +522,7 @@ struct MapPage: View {
             } else {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
+                      Group {
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                             infoCard("我的电量", batteryText + (device.charging ? " · 充电中" : ""))
                             infoCard("我的网络", device.network)
@@ -546,6 +547,8 @@ struct MapPage: View {
                         Divider()
                         Text("对方").font(.headline)
                         NotBoundView(what: "位置和状态")
+                      }
+                      Group {
                         HStack(spacing: 10) {
                             bigButton("绑定对方", "heart.fill") { showBindAlert = true }
                         }
@@ -555,7 +558,6 @@ struct MapPage: View {
                         }
                         bigButton("屏幕共享", "rectangle.on.rectangle") { showBindAlert = true }
                         bigButton("一起听歌", "music.note") { showBindAlert = true }
-
                         Divider()
                         Text("好友").font(.headline)
                         Text("暂无好友").foregroundColor(.secondary)
@@ -566,6 +568,7 @@ struct MapPage: View {
                             Text("冻结位置").tag("冻结位置")
                         }.pickerStyle(.segmented)
                         bigButton("加好友", "person.badge.plus") { showBindAlert = true }
+                      }
                     }
                     .padding(.bottom, 8)
                 }
