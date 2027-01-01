@@ -22,13 +22,18 @@ targets:
         NSLocationWhenInUseUsageDescription: 用于在地图上显示你的位置，和好友、情侣共享
         NSLocationAlwaysAndWhenInUseUsageDescription: 用于到家离家提醒和位置共享
         NSMotionUsageDescription: 用于显示今天的步数
+        NSHealthShareUsageDescription: 用于显示你的真实睡眠时长
         NSCameraUsageDescription: 用于视频通话
         NSMicrophoneUsageDescription: 用于语音和视频通话
+    entitlements:
+      path: ZaiYiQi/ZaiYiQi.entitlements
+      properties:
+        com.apple.developer.healthkit: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nanxi.zaiyiqi
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

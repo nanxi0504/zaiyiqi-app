@@ -3,6 +3,7 @@ import MapKit
 import CoreLocation
 import CoreMotion
 import Network
+import HealthKit
 import UIKit
 
 let pink = Color(red: 1.0, green: 0.36, blue: 0.54)
@@ -34,6 +35,8 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var speedKmh = 0
     @Published var isDriving = false            // only true in a car / sustained fast speed
     @Published var weatherText: String? = nil   // real weather at own location (Open-Meteo)
+    @Published var sleepText: String? = nil     // real HealthKit sleep, nil = no data / not authorized
+    @Published var unlockCounts: [String: Int] = [:]  // counted on this phone only, while app is alive
     @Published var events: [OwnEvent] = []
     @Published var homeCoordinate: CLLocationCoordinate2D? = nil
     @Published var anniversary: Date? = nil
@@ -43,6 +46,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let pedometer = CMPedometer()
     private let activityManager = CMMotionActivityManager()
     private let monitor = NWPathMonitor()
+    private let healthStore = HKHealthStore()
     private var automotive = false
     private var sustainedFast = false
     private var fastSince: Date? = nil
@@ -70,8 +74,11 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
             }
         }
         monitor.start(queue: DispatchQueue(label: "net"))
+        NotificationCenter.default.addObserver(self, selector: #selector(deviceUnlocked),
+            name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
         loadStored()
         addEvent(icon: "app.badge", title: "打开了佘", detail: "本机记录")
+        requestSleep()
         startPedometer()
         startActivity()
     }
@@ -88,6 +95,10 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
                                                     longitude: d.double(forKey: "homeLon"))
         }
         if let t = d.object(forKey: "anniversary") as? Date { anniversary = t }
+        unlockCounts = d.dictionary(forKey: "unlockCounts") as? [String: Int] ?? [:]
+        if d.object(forKey: "unlockRecordStart") == nil {
+            d.set(Date(), forKey: "unlockRecordStart")
+        }
     }
     private func saveEvents() {
         if let data = try? JSONEncoder().encode(events) {
@@ -125,6 +136,61 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
             to: Calendar.current.startOfDay(for: Date())).day ?? 0
         return "第 \(days + 1) 天"
     }
+    // MARK: unlock counting (this phone only; missed while app is killed)
+    private func dayKey(_ day: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: day)
+    }
+    @objc private func deviceUnlocked() {
+        let key = dayKey(Date())
+        unlockCounts[key, default: 0] += 1
+        UserDefaults.standard.set(unlockCounts, forKey: "unlockCounts")
+        addEvent(icon: "lock.open.fill", title: "解锁了手机", detail: "本机记录")
+    }
+    func unlockText(on day: Date) -> String {
+        if let start = UserDefaults.standard.object(forKey: "unlockRecordStart") as? Date,
+           Calendar.current.startOfDay(for: day) < Calendar.current.startOfDay(for: start) {
+            return "暂无"
+        }
+        return "\(unlockCounts[dayKey(day)] ?? 0) 次"
+    }
+
+    // MARK: sleep from HealthKit (real data only)
+    func requestSleep() {
+        guard HKHealthStore.isHealthDataAvailable(),
+              let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return }
+        healthStore.requestAuthorization(toShare: nil, read: [sleepType]) { [weak self] _, _ in
+            self?.loadSleep(on: Date()) { text in
+                DispatchQueue.main.async { self?.sleepText = text }
+            }
+        }
+    }
+    func loadSleep(on day: Date, completion: @escaping (String?) -> Void) {
+        guard HKHealthStore.isHealthDataAvailable(),
+              let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else {
+            completion(nil); return
+        }
+        let cal = Calendar.current
+        let start = cal.date(byAdding: .hour, value: -6, to: cal.startOfDay(for: day))!
+        let end = min(Date(), cal.date(byAdding: .hour, value: 12, to: cal.startOfDay(for: day))!)
+        guard end > start else { completion(nil); return }
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
+        let query = HKSampleQuery(sampleType: sleepType, predicate: predicate,
+                                  limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, _ in
+            var seconds: TimeInterval = 0
+            for sample in (samples as? [HKCategorySample]) ?? [] {
+                let v = HKCategoryValueSleepAnalysis(rawValue: sample.value)
+                if v == .asleepCore || v == .asleepDeep || v == .asleepREM || v == .asleepUnspecified {
+                    seconds += sample.endDate.timeIntervalSince(sample.startDate)
+                }
+            }
+            guard seconds > 0 else { completion(nil); return }
+            let mins = Int(seconds / 60)
+            completion(mins >= 60 ? "\(mins / 60) 小时 \(mins % 60) 分" : "\(mins) 分")
+        }
+        healthStore.execute(query)
+    }
+
     var visitedPlaces: [String] {
         var seen: [String] = []
         for e in events.reversed() where e.title.hasPrefix("到达了") {
@@ -215,7 +281,8 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func reverseGeocode(_ loc: CLLocation) {
         CLGeocoder().reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
             guard let self = self, let p = placemarks?.first else { return }
-            let name = [p.subLocality, p.locality].compactMap { $0 }.first ?? p.name ?? "当前位置"
+            let parts = [p.locality, p.thoroughfare].compactMap { $0 }
+            let name = parts.isEmpty ? (p.subLocality ?? p.name ?? "当前位置") : parts.joined(separator: " · ")
             DispatchQueue.main.async {
                 self.placeName = name
                 if self.lastPlace != nil && self.lastPlace != name {
@@ -530,7 +597,7 @@ struct MapPage: View {
                             infoCard("我这边天气", device.weatherText ?? "暂无")
                             if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
                             infoCard("本次打开佘", timeText(device.openedAt))
-                            infoCard("睡眠", "暂无")
+                            infoCard("睡眠", device.sleepText ?? "暂无")
                             infoCard("到家离家", device.homeStatus)
                         }
                         HStack(spacing: 10) {
@@ -651,6 +718,7 @@ struct ReportPage: View {
     @State private var who = "我的"
     @State private var day = Calendar.current.startOfDay(for: Date())
     @State private var daySteps: Int? = nil
+    @State private var daySleep: String? = nil
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -666,10 +734,13 @@ struct ReportPage: View {
                             infoCard("我的网络", device.network)
                             infoCard("我这边天气", device.weatherText ?? "暂无")
                             infoCard("我在哪", device.placeName)
-                            infoCard("屏幕时长", "暂无")
-                            infoCard("解锁次数", "暂无")
-                            infoCard("睡眠", "暂无")
+                            infoCard("解锁次数（本机记录）", device.unlockText(on: day))
+                            infoCard("睡眠", daySleep ?? "暂无")
                             infoCard("到家离家", device.homeStatus)
+                        }
+                        if daySleep == nil {
+                            Text("睡眠暂无：在健康 App 里授权佘读取睡眠后，这里显示真实时长")
+                                .font(.caption).foregroundColor(.secondary)
                         }
                         Text("敏感记录").font(.headline)
                         row("定位权限", authText)
@@ -690,7 +761,10 @@ struct ReportPage: View {
         default: return "未开启"
         }
     }
-    func loadSteps() { device.steps(on: day) { daySteps = $0 } }
+    func loadSteps() {
+        device.steps(on: day) { daySteps = $0 }
+        device.loadSleep(on: day) { text in DispatchQueue.main.async { daySleep = text } }
+    }
     func card(_ t: String, _ v: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(t).font(.caption).foregroundColor(.secondary)
