@@ -975,7 +975,6 @@ extension DeviceState {
                 self.serverFriends = r.friends
                 self.couplePending = r.couplePending
                 self.groups = r.groups ?? []
-                self.handleRing(r.ring)
                 self.checkPartnerAlerts()
                 self.syncWidgetData()
                 self.loadPartnerTimeZone()
@@ -991,31 +990,6 @@ extension DeviceState {
         } catch { /* keep last real data, never invent */ }
     }
 
-    private var lastRingAt: Double = UserDefaults.standard.double(forKey: "lastRingAt")
-    func handleRing(_ ring: RingInfo?) {
-        guard let ring = ring, ring.at > lastRingAt,
-              Date().timeIntervalSince1970 * 1000 - ring.at < 120000 else { return }
-        lastRingAt = ring.at
-        UserDefaults.standard.set(ring.at, forKey: "lastRingAt")
-        for i in 0..<6 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.2) {
-                AudioServicesPlaySystemSound(SystemSoundID(1005))
-                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-            }
-        }
-        let content = UNMutableNotificationContent()
-        content.title = "\(ring.fromName) 在找你的手机"
-        content.body = "点开佘看看"
-        content.sound = .default
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: "ring-\(Int(ring.at))", content: content, trigger: nil),
-            withCompletionHandler: nil)
-    }
-    func ringPhone(toId: Int) async -> Bool {
-        struct R: Decodable { var ok: Bool }
-        do { let _: R = try await api("/api/ring", method: "POST", body: ["toId": toId]); return true }
-        catch { return false }
-    }
     func uploadPresence(force: Bool) {
         guard token != nil else { return }
         if !force, let last = lastPresenceUpload,
