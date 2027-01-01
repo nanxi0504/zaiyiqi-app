@@ -1033,7 +1033,8 @@ struct MapPage: View {
                     if let loc = device.location {
                         Annotation("我", coordinate: loc.coordinate) {
                             personBubble(initial: "我",
-                                label: "我" + (device.battery.map { " \($0)%" } ?? ""),
+                                label: "我" + (device.battery.map { " \($0)%" } ?? "")
+                                    + (device.displayStatus != "无" ? " · \(device.displayStatus)" : ""),
                                 color: pink)
                                 .onTapGesture { zoom(to: loc.coordinate) }
                         }
@@ -1043,7 +1044,8 @@ struct MapPage: View {
                         let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                         Annotation(partner.name, coordinate: coord) {
                             personBubble(initial: String(partner.name.prefix(1)),
-                                label: partner.name + (pp.battery.map { " \($0)%" } ?? ""),
+                                label: partner.name + (pp.battery.map { " \($0)%" } ?? "")
+                                    + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
                                 color: Color(red: 0.45, green: 0.85, blue: 0.55))
                                 .onTapGesture { zoom(to: coord) }
                         }
@@ -1053,7 +1055,8 @@ struct MapPage: View {
                             let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                             Annotation(f.name, coordinate: coord) {
                                 personBubble(initial: String(f.name.prefix(1)),
-                                    label: f.name + (pp.battery.map { " \($0)%" } ?? ""),
+                                    label: f.name + (pp.battery.map { " \($0)%" } ?? "")
+                                        + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
                                     color: Color(red: 0.35, green: 0.65, blue: 0.95))
                                     .onTapGesture { zoom(to: coord) }
                             }
@@ -1233,7 +1236,15 @@ struct MapPage: View {
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(pink.opacity(0.12)).clipShape(Capsule())
                         }
-                        Text("\(device.placeName) · \(device.stayDurationText)").font(.subheadline).foregroundColor(.secondary)
+                        HStack(spacing: 6) {
+                            Text("\(device.placeName) · \(device.stayDurationText)")
+                                .font(.subheadline).foregroundColor(.secondary)
+                            if device.displayStatus != "无" {
+                                Text(device.displayStatus).font(.caption.bold()).foregroundColor(.white)
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(pink).clipShape(Capsule())
+                            }
+                        }
                     }
                     Spacer()
                     VStack(alignment: .trailing) {
