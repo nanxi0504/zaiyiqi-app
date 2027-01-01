@@ -73,6 +73,16 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var account: ServerUser? = nil
     @Published var partner: PartnerInfo? = nil
     @Published var incomingCall: IncomingCall? = nil
+    @Published var updateURL: String? = nil
+    func checkUpdate() {
+        struct V: Decodable { var build: Int; var url: String }
+        Task {
+            if let v: V = try? await api("/api/version") {
+                let mine = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
+                await MainActor.run { self.updateURL = v.build > mine ? v.url : nil }
+            }
+        }
+    }
     @Published var avatarConfig: AvatarConfig = AvatarConfig.from(
         json: UserDefaults.standard.string(forKey: "avatarConfig")) ?? AvatarConfig()
     func saveAvatar(_ c: AvatarConfig) {
@@ -1281,7 +1291,7 @@ struct RootView: View {
             }
             .tint(pink)
         }
-        .onAppear { device.requestLocation(); device.refreshBattery() }
+        .onAppear { device.requestLocation(); device.refreshBattery(); device.checkUpdate() }
         .sheet(item: $device.incomingCall) { call in
             IncomingCallPage(device: device, call: call)
         }
@@ -1390,6 +1400,7 @@ struct MapPage: View {
     @State private var showFindPhone = false
     @State private var callMode: String? = nil
     @State private var showAvatarCreator = false
+    @State private var showDiscover = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -1465,6 +1476,14 @@ struct MapPage: View {
                 }
                 VStack(spacing: 0) {
                     header
+                    if let updateURL = device.updateURL, let url = URL(string: updateURL) {
+                        Link(destination: url) {
+                            Label("有新版本，点这里更新", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.bold()).foregroundColor(.white)
+                                .frame(maxWidth: .infinity).padding(.vertical, 10)
+                                .background(pink).clipShape(Capsule())
+                        }.padding(.horizontal, 12).padding(.top, 8)
+                    }
                     if device.authStatus != .authorizedAlways || !device.preciseLocation {
                         permissionBanner
                     }
@@ -1535,6 +1554,7 @@ struct MapPage: View {
             .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
             .sheet(isPresented: $showFindPhone) { FindPhonePage(device: device) }
             .sheet(isPresented: $showAvatarCreator) { AvatarCreatorPage(device: device) }
+            .sheet(isPresented: $showDiscover) { DiscoverPage(device: device) }
             .sheet(item: Binding(get: { callMode.map { CallModeItem(mode: $0) } },
                                  set: { if $0 == nil { callMode = nil } })) { item in
                 CallPickerPage(device: device, mode: item.mode)
@@ -1734,7 +1754,10 @@ struct MapPage: View {
                             bigButton("一起看视频", "play.rectangle.fill") { showWatch = true }
                         }
                     }
-bigButton("捏小人", "person.crop.circle.badge.plus") { showAvatarCreator = true }
+HStack(spacing: 10) {
+                        bigButton("捏小人", "person.crop.circle.badge.plus") { showAvatarCreator = true }
+                        bigButton("发现", "safari.fill") { showDiscover = true }
+                    }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
                                                 ShareLink(item: device.emergencyText) {
