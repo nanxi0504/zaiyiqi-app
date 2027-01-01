@@ -873,8 +873,6 @@ extension DeviceState {
             "locked": lastLockState ?? !UIApplication.shared.isProtectedDataAvailable,
             "status": displayStatus, "visibility": visibility,
             "deviceModel": deviceModelText,
-            "systemVersion": "iOS " + UIDevice.current.systemVersion,
-            "storageFree": storageFreeText,
         ]
         if let loc = location { body["lat"] = loc.coordinate.latitude; body["lon"] = loc.coordinate.longitude }
         if let battery = battery { body["battery"] = battery }
@@ -1203,6 +1201,7 @@ struct MapPage: View {
     @State private var showSettings = false
     @State private var satellite = false
     @State private var showPartnerCard = false
+    @State private var showMyCard = false
     @State private var showWatch = false
     @State private var showVideoCall = false
     @State private var showARFind = false
@@ -1238,7 +1237,7 @@ struct MapPage: View {
                                     + (device.displayStatus != "无" ? " · \(device.displayStatus)" : ""),
                                 color: pink,
                                 action: mapAction(status: device.displayStatus, charging: device.charging, speedKmh: device.speedKmh))
-                                .onTapGesture { zoom(to: loc.coordinate) }
+                                .onTapGesture { zoom(to: loc.coordinate); showMyCard = true }
                         }
                     }
                     if let partner = device.partner, let pp = partner.presence,
@@ -1342,6 +1341,7 @@ struct MapPage: View {
             .sheet(isPresented: $showTrack) { TrackPage(device: device) }
             .sheet(isPresented: $showSettings) { SettingsPage(device: device) }
             .sheet(isPresented: $showPartnerCard) { PartnerCardPage(device: device) }
+            .sheet(isPresented: $showMyCard) { MyCardPage(device: device) }
             .sheet(isPresented: $showWatch) { WatchTogetherPage(device: device) }
             .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
             .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
@@ -1494,6 +1494,7 @@ struct MapPage: View {
                     infoCard("我的网络", device.network)
                     infoCard("我这边天气", device.weatherText ?? "暂无")
                     infoCard("我的步数", stepsText)
+                    infoCard("手机型号", device.deviceModelText)
                     if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
                 }
             } else {
@@ -1508,6 +1509,10 @@ struct MapPage: View {
                     HStack(spacing: 10) {
                         infoCard("在这个位置", device.stayDurationText)
                         infoCard("睡眠", device.sleepText ?? "暂无")
+                        infoCard("手机型号", device.deviceModelText)
+                        if let partner = device.partner {
+                            infoCard("对方型号", partner.presence?.deviceModel ?? "暂无")
+                        }
                     }
                     if let partner = device.partner, let pp = partner.presence,
                        let lat = pp.lat, let lon = pp.lon {
@@ -3397,8 +3402,6 @@ struct PartnerCardPage: View {
                             infoCard("到家离家", device.partnerHomeText)
                             infoCard("状态", pp?.status ?? "暂无")
                             infoCard("手机型号", pp?.deviceModel ?? "暂无")
-                            infoCard("系统版本", pp?.systemVersion ?? "暂无")
-                            infoCard("存储剩余", pp?.storageFree ?? "暂无")
                         }
                         if let pp = pp, let lat = pp.lat, let lon = pp.lon {
                             Button {
@@ -3760,6 +3763,43 @@ struct MapCharacterView: View {
             .onAppear { bob = true }
             Text(label).font(.caption2.bold()).padding(.horizontal, 7).padding(.vertical, 2)
                 .background(.white).clipShape(Capsule()).shadow(radius: 3)
+        }
+    }
+}
+
+// MARK: - My profile card (tap own avatar on map)
+struct MyCardPage: View {
+    @ObservedObject var device: DeviceState
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    ZStack {
+                        Circle().fill(pink).frame(width: 120, height: 120)
+                            .overlay(Circle().stroke(.white, lineWidth: 4))
+                            .shadow(color: pink.opacity(0.35), radius: 12, y: 4)
+                        Text("我").font(.system(size: 52, weight: .bold)).foregroundColor(.white)
+                    }
+                    Text(device.account?.name ?? "我").font(.title.bold())
+                    if device.displayStatus != "无" {
+                        Text(device.displayStatus).font(.headline).foregroundColor(pink)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(pink.opacity(0.12)).clipShape(Capsule())
+                    }
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                        infoCard("手机型号", device.deviceModelText)
+                        infoCard("电量", (device.battery.map { "\($0)%" } ?? "暂无")
+                                 + (device.charging ? " · 充电中" : ""))
+                        infoCard("在哪", device.placeName)
+                        infoCard("网络", device.network)
+                        infoCard("步数", device.stepsToday.map { "\($0) 步" } ?? "暂无")
+                        infoCard("睡眠", device.sleepText ?? "暂无")
+                    }
+                }.padding(20)
+            }
+            .background(pageBg)
+            .navigationTitle("我的资料卡")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 }
