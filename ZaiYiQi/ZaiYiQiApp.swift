@@ -74,6 +74,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var account: ServerUser? = nil
     @Published var partner: PartnerInfo? = nil
     @Published var incomingCall: IncomingCall? = nil
+    var lastRingAt: Double = UserDefaults.standard.double(forKey: "lastRingAt")
     @Published var updateURL: String? = nil
     func checkUpdate() {
         struct V: Decodable { var build: Int; var url: String }
@@ -1011,7 +1012,6 @@ extension DeviceState {
         } catch { /* keep last real data, never invent */ }
     }
 
-    private var lastRingAt: Double = UserDefaults.standard.double(forKey: "lastRingAt")
     func handleRing(_ ring: RingInfo?) {
         guard let ring = ring, ring.at > lastRingAt,
               Date().timeIntervalSince1970 * 1000 - ring.at < 120000 else { return }
