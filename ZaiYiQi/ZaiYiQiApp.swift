@@ -78,6 +78,53 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var lowBatteryAlertOn = true
     @Published var burnOn = false
     @Published var burnSeconds = 10
+    @Published var appBackground: UIImage? = nil
+    @Published var chatBackground: UIImage? = nil
+    var deviceModelText: String {
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let machine = withUnsafePointer(to: &systemInfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(validatingUTF8: $0) }
+        } ?? ""
+        let names = ["iPhone15,2": "iPhone 14 Pro", "iPhone15,3": "iPhone 14 Pro Max",
+                     "iPhone15,4": "iPhone 15", "iPhone15,5": "iPhone 15 Plus",
+                     "iPhone16,1": "iPhone 15 Pro", "iPhone16,2": "iPhone 15 Pro Max",
+                     "iPhone17,1": "iPhone 16 Pro", "iPhone17,2": "iPhone 16 Pro Max",
+                     "iPhone17,3": "iPhone 16", "iPhone17,4": "iPhone 16 Plus",
+                     "iPhone17,5": "iPhone 16e", "iPhone18,1": "iPhone 17 Pro",
+                     "iPhone18,2": "iPhone 17 Pro Max", "iPhone18,3": "iPhone 17",
+                     "iPhone18,4": "iPhone Air"]
+        return names[machine] ?? (machine.isEmpty ? UIDevice.current.model : machine)
+    }
+    var storageFreeText: String {
+        let attrs = try? FileManager.default.attributesOfFileSystem(
+            forPath: NSHomeDirectory())
+        guard let free = attrs?[.systemFreeSize] as? NSNumber else { return "暂无" }
+        let gb = Double(free.int64Value) / 1_000_000_000
+        return String(format: "剩余 %.1f GB", gb)
+    }
+    func backgroundURL(_ kind: String) -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(kind + "-background.jpg")
+    }
+    func loadBackgrounds() {
+        if let data = try? Data(contentsOf: backgroundURL("app")) {
+            appBackground = UIImage(data: data)
+        }
+        if let data = try? Data(contentsOf: backgroundURL("chat")) {
+            chatBackground = UIImage(data: data)
+        }
+    }
+    func setBackground(_ kind: String, data: Data?) {
+        if let data = data, let image = UIImage(data: data),
+           let jpeg = image.jpegData(compressionQuality: 0.8) {
+            try? jpeg.write(to: backgroundURL(kind))
+            if kind == "app" { appBackground = image } else { chatBackground = image }
+        } else {
+            try? FileManager.default.removeItem(at: backgroundURL(kind))
+            if kind == "app" { appBackground = nil } else { chatBackground = nil }
+        }
+    }
     @Published var companyCoordinate: CLLocationCoordinate2D? = nil
     @Published var schoolCoordinate: CLLocationCoordinate2D? = nil
     private var prevPartnerAtPlace: [String: Bool] = [:]
@@ -169,6 +216,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         lowBatteryAlertOn = d.object(forKey: "lowBatteryAlertOn") as? Bool ?? true
         burnOn = d.bool(forKey: "burnOn")
         burnSeconds = d.object(forKey: "burnSeconds") as? Int ?? 10
+        loadBackgrounds()
         if d.object(forKey: "companyLat") != nil {
             companyCoordinate = CLLocationCoordinate2D(latitude: d.double(forKey: "companyLat"),
                                                        longitude: d.double(forKey: "companyLon"))
@@ -635,6 +683,7 @@ struct PresenceInfo: Codable {
     var locked: Bool?; var lastUnlockAt: Double?; var lastLockAt: Double?
     var status: String?; var updatedAt: Double?; var homeLat: Double?; var homeLon: Double?
     var companyLat: Double?; var companyLon: Double?; var schoolLat: Double?; var schoolLon: Double?
+    var deviceModel: String?; var systemVersion: String?; var storageFree: String?
 }
 struct FriendInfo: Codable, Identifiable {
     var id: Int; var name: String; var code: String
@@ -762,6 +811,9 @@ extension DeviceState {
             "place": placeName, "charging": charging, "network": network,
             "locked": lastLockState ?? !UIApplication.shared.isProtectedDataAvailable,
             "status": displayStatus, "visibility": visibility,
+            "deviceModel": deviceModelText,
+            "systemVersion": "iOS " + UIDevice.current.systemVersion,
+            "storageFree": storageFreeText,
         ]
         if let loc = location { body["lat"] = loc.coordinate.latitude; body["lon"] = loc.coordinate.longitude }
         if let battery = battery { body["battery"] = battery }
@@ -979,14 +1031,20 @@ extension DeviceState {
 struct RootView: View {
     @StateObject var device = DeviceState()
     var body: some View {
-        TabView {
+        ZStack {
+            if let bg = device.appBackground {
+                Image(uiImage: bg).resizable().scaledToFill()
+                    .ignoresSafeArea().opacity(0.35)
+            }
+            TabView {
             MapPage(device: device).tabItem { Label("地图", systemImage: "mappin.and.ellipse") }
             FeedPage(device: device).tabItem { Label("动态", systemImage: "clock") }
             ReportPage(device: device).tabItem { Label("报告", systemImage: "chart.bar") }
             ChatListPage(device: device).tabItem { Label("聊天", systemImage: "bubble.left.and.bubble.right") }
             SharedListPage().tabItem { Label("清单", systemImage: "checklist") }
+            }
+            .tint(pink)
         }
-        .tint(pink)
         .onAppear { device.requestLocation(); device.refreshBattery() }
     }
 }
@@ -2018,7 +2076,13 @@ struct ChatPage: View {
                 }
             }.padding(12)
         }
-        .background(pageBg)
+        .background(
+            ZStack {
+                pageBg
+                if let bg = device.chatBackground {
+                    Image(uiImage: bg).resizable().scaledToFill().opacity(0.4)
+                }
+            }.ignoresSafeArea())
         .navigationTitle(otherName)
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: pickerItem) { _, item in
@@ -2647,9 +2711,29 @@ struct SettingsPage: View {
     @State private var showAnniversaryPicker = false
     @State private var anniversaryDraft = Date()
     @State private var liveActivityOn = false
+    @State private var appBgItem: PhotosPickerItem? = nil
+    @State private var chatBgItem: PhotosPickerItem? = nil
     var body: some View {
         NavigationStack {
             Form {
+                Section("背景") {
+                    PhotosPicker(selection: $appBgItem, matching: .images) {
+                        Label("软件背景图", systemImage: "photo")
+                    }
+                    if device.appBackground != nil {
+                        Button("清除软件背景", role: .destructive) {
+                            device.setBackground("app", data: nil)
+                        }
+                    }
+                    PhotosPicker(selection: $chatBgItem, matching: .images) {
+                        Label("聊天背景图", systemImage: "photo.on.rectangle")
+                    }
+                    if device.chatBackground != nil {
+                        Button("清除聊天背景", role: .destructive) {
+                            device.setBackground("chat", data: nil)
+                        }
+                    }
+                }
                 Section("账号") {
                     NavigationLink {
                         AccountPage(device: device)
@@ -2763,6 +2847,24 @@ struct SettingsPage: View {
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: appBgItem) { _, item in
+                guard let item = item else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        await MainActor.run { device.setBackground("app", data: data) }
+                    }
+                    appBgItem = nil
+                }
+            }
+            .onChange(of: chatBgItem) { _, item in
+                guard let item = item else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        await MainActor.run { device.setBackground("chat", data: data) }
+                    }
+                    chatBgItem = nil
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
@@ -2970,7 +3072,13 @@ struct GroupChatPage: View {
                 }
             }.padding(12)
         }
-        .background(pageBg)
+        .background(
+            ZStack {
+                pageBg
+                if let bg = device.chatBackground {
+                    Image(uiImage: bg).resizable().scaledToFill().opacity(0.4)
+                }
+            }.ignoresSafeArea())
         .navigationTitle(group.name)
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: pickerItem) { _, item in
@@ -3027,6 +3135,9 @@ struct PartnerCardPage: View {
                             infoCard("网络", pp?.network ?? "暂无")
                             infoCard("到家离家", device.partnerHomeText)
                             infoCard("状态", pp?.status ?? "暂无")
+                            infoCard("手机型号", pp?.deviceModel ?? "暂无")
+                            infoCard("系统版本", pp?.systemVersion ?? "暂无")
+                            infoCard("存储剩余", pp?.storageFree ?? "暂无")
                         }
                         if let pp = pp, let lat = pp.lat, let lon = pp.lon {
                             Button {
