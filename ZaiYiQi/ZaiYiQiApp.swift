@@ -455,7 +455,29 @@ func infoCard(_ title: String, _ value: String) -> some View {
         Text(value).font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(12).background(pink.opacity(0.07)).clipShape(RoundedRectangle(cornerRadius: 16))
+    .padding(14).background(pink.opacity(0.07)).clipShape(RoundedRectangle(cornerRadius: 20))
+}
+
+struct PressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+    }
+}
+
+struct EmptyState: View {
+    let icon: String
+    let text: String
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon).font(.system(size: 36)).foregroundColor(pink.opacity(0.45))
+            Text(text).font(.subheadline).foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 36)
+    }
 }
 
 struct NotBoundView: View {
@@ -661,7 +683,11 @@ struct MapPage: View {
     func headerAvatar(_ initial: String, _ color: Color) -> some View {
         ZStack {
             Circle().fill(color).frame(width: 48, height: 48)
-                .overlay(Circle().stroke(.white, lineWidth: 3)).shadow(radius: 4)
+                .overlay(Circle().stroke(
+                    LinearGradient(colors: [pink, Color(red: 0.45, green: 0.85, blue: 0.55)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: 3))
+                .shadow(color: pink.opacity(0.35), radius: 6, y: 2)
             Text(initial).font(.headline.bold()).foregroundColor(.white)
         }
     }
@@ -679,7 +705,7 @@ struct MapPage: View {
                 VStack(spacing: 4) {
                     HStack(spacing: 6) {
                         headerAvatar("我", pink)
-                        Image(systemName: "heart.fill").font(.system(size: 22)).foregroundColor(pink)
+                        BeatingHeart(size: 24)
                         headerAvatar("她", Color(red: 0.45, green: 0.85, blue: 0.55))
                     }
                     ECGLine().frame(width: 110, height: 24)
@@ -860,14 +886,14 @@ struct MapPage: View {
             Label(title, systemImage: icon).font(.headline)
                 .frame(maxWidth: .infinity).padding(.vertical, 14)
                 .background(pink).foregroundColor(.white).clipShape(Capsule())
-        }
+        }.buttonStyle(PressStyle())
     }
     func smallButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon).font(.subheadline.bold())
                 .frame(maxWidth: .infinity).padding(.vertical, 12)
                 .background(pink.opacity(0.12)).foregroundColor(pink).clipShape(Capsule())
-        }
+        }.buttonStyle(PressStyle())
     }
 }
 
@@ -889,8 +915,7 @@ struct FeedPage: View {
                     } else {
                         DateStrip(selected: $day)
                         if dayEvents.isEmpty {
-                            Text("这天暂无记录").foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity).padding(.vertical, 40)
+                            EmptyState(icon: "clock", text: "这天暂无记录")
                         }
                         ForEach(dayEvents) { e in
                             HStack(spacing: 14) {
@@ -1211,7 +1236,7 @@ struct VoicePage: View {
                 .multilineTextAlignment(.center)
             if store.memos.isEmpty {
                 Spacer()
-                Text("暂无语音，点下面按钮录一条").foregroundColor(.secondary)
+                EmptyState(icon: "mic.slash", text: "暂无语音，点下面按钮录一条")
                 Spacer()
             } else {
                 List {
@@ -1292,7 +1317,7 @@ struct SharedListPage: View {
                 }
                 if items.isEmpty {
                     Spacer()
-                    Text("清单是空的").foregroundColor(.secondary)
+                    EmptyState(icon: "checklist", text: "清单是空的，加上第一件吧")
                     Spacer()
                 } else {
                     List {
@@ -1377,12 +1402,33 @@ struct ECGLine: View {
                 p.addLine(to: CGPoint(x: w, y: mid))
             }
             .trim(from: 0, to: phase)
-            .stroke(pink, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+            .stroke(LinearGradient(colors: [pink, Color(red: 0.45, green: 0.85, blue: 0.55)],
+                                   startPoint: .leading, endPoint: .trailing),
+                    style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+            .shadow(color: pink.opacity(0.7), radius: 4)
         }
         .onAppear {
             withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) {
                 phase = 1
             }
         }
+    }
+}
+
+// MARK: - Beating heart (bound couple header)
+struct BeatingHeart: View {
+    var size: CGFloat = 24
+    @State private var beat = false
+    var body: some View {
+        Image(systemName: "heart.fill")
+            .font(.system(size: size))
+            .foregroundColor(pink)
+            .scaleEffect(beat ? 1.22 : 1.0)
+            .shadow(color: pink.opacity(0.55), radius: beat ? 8 : 3)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                    beat = true
+                }
+            }
     }
 }
