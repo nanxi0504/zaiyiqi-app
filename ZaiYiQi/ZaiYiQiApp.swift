@@ -109,7 +109,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
     func setAnniversary(_ date: Date?) {
         anniversary = date
-        if let date { UserDefaults.standard.set(date, forKey: "anniversary") }
+        if let date = date { UserDefaults.standard.set(date, forKey: "anniversary") }
         else { UserDefaults.standard.removeObject(forKey: "anniversary") }
     }
     var homeStatus: String {
@@ -177,7 +177,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func startActivity() {
         guard CMMotionActivityManager.isActivityAvailable() else { return }
         activityManager.startActivityUpdates(to: .main) { [weak self] activity in
-            guard let self, let activity else { return }
+            guard let self = self, let activity = activity else { return }
             self.automotive = activity.automotive && activity.confidence != .low
             self.updateDriving()
         }
@@ -214,7 +214,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
     private func reverseGeocode(_ loc: CLLocation) {
         CLGeocoder().reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
-            guard let self, let p = placemarks?.first else { return }
+            guard let self = self, let p = placemarks?.first else { return }
             let name = [p.subLocality, p.locality].compactMap { $0 }.first ?? p.name ?? "当前位置"
             DispatchQueue.main.async {
                 self.placeName = name
@@ -230,7 +230,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         lastWeatherFetch = Date()
         let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.coordinate.latitude)&longitude=\(loc.coordinate.longitude)&current=temperature_2m,weather_code")!
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let data,
+            guard let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let current = json["current"] as? [String: Any],
                   let temp = current["temperature_2m"] as? Double,
@@ -266,6 +266,10 @@ struct RootView: View {
 }
 
 // MARK: - Shared bits
+func timeText(_ date: Date) -> String {
+    let f = DateFormatter(); f.timeStyle = .short; f.dateStyle = .none
+    return f.string(from: date)
+}
 func infoCard(_ title: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 4) {
         Text(title).font(.caption).foregroundColor(.secondary)
@@ -321,7 +325,7 @@ struct DateStrip: View {
 // MARK: - Map page: own real location only until someone is bound
 struct MapPage: View {
     @ObservedObject var device: DeviceState
-    @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
+    @State private var camera: MapCameraPosition = .automatic
     @State private var expanded = false
     @State private var dragOffset: CGFloat = 0
     @State private var visibility = "精准位置"
@@ -353,7 +357,7 @@ struct MapPage: View {
         NavigationStack {
             ZStack(alignment: .bottom) {
                 Map(position: $camera) {
-                    UserAnnotation()
+                    // Me: same avatar bubble as partner/friends, no blue-dot special case.
                     if let loc = device.location {
                         Annotation("我", coordinate: loc.coordinate) {
                             personBubble(initial: "我",
@@ -365,7 +369,7 @@ struct MapPage: View {
                 }
                 .mapStyle(.standard)
                 .ignoresSafeArea(edges: .top)
-                .onChange(of: device.location?.coordinate.latitude) {
+                .onChange(of: device.location?.coordinate.latitude) { _, _ in
                     if !centeredOnce, let loc = device.location {
                         centeredOnce = true
                         withAnimation(.easeInOut(duration: 0.6)) {
@@ -524,7 +528,7 @@ struct MapPage: View {
                             infoCard("我的步数", stepsText)
                             infoCard("我这边天气", device.weatherText ?? "暂无")
                             if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
-                            infoCard("本次打开佘", device.openedAt.formatted(date: .omitted, time: .shortened))
+                            infoCard("本次打开佘", timeText(device.openedAt))
                             infoCard("睡眠", "暂无")
                             infoCard("到家离家", device.homeStatus)
                         }
@@ -624,7 +628,7 @@ struct FeedPage: View {
                                     }
                                 }
                                 Spacer()
-                                Text(e.date.formatted(date: .omitted, time: .shortened))
+                                Text(timeText(e.date))
                                     .font(.caption).foregroundColor(.secondary)
                             }
                             .padding(14).background(.white).clipShape(RoundedRectangle(cornerRadius: 20))
@@ -673,7 +677,7 @@ struct ReportPage: View {
             .background(pageBg)
             .navigationTitle("手机报告")
             .onAppear { loadSteps() }
-            .onChange(of: day) { loadSteps() }
+            .onChange(of: day) { _, _ in loadSteps() }
         }
     }
     var authText: String {
