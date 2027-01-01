@@ -27,15 +27,44 @@ targets:
         NSHealthShareUsageDescription: 用于显示你的真实睡眠时长
         NSCameraUsageDescription: 用于视频通话
         NSMicrophoneUsageDescription: 用于语音消息、语音和视频通话
+        NSSupportsLiveActivities: true
     entitlements:
       path: ZaiYiQi/ZaiYiQi.entitlements
       properties:
         com.apple.developer.healthkit: true
+        com.apple.security.application-groups:
+          - group.com.nanxi.zaiyiqi
+    dependencies:
+      - target: SheWidget
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nanxi.zaiyiqi
-        MARKETING_VERSION: "1.6"
+        MARKETING_VERSION: "1.7"
         CURRENT_PROJECT_VERSION: "7"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  SheWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - SheWidget
+    info:
+      path: SheWidget/Info.plist
+      properties:
+        CFBundleDisplayName: 佘
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: SheWidget/SheWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.nanxi.zaiyiqi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nanxi.zaiyiqi.widget
+        MARKETING_VERSION: "1.7"
+        CURRENT_PROJECT_VERSION: "7"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
