@@ -72,6 +72,8 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     // Backend account + real partner/friend data (nil/empty until server says so)
     @Published var account: ServerUser? = nil
     @Published var partner: PartnerInfo? = nil
+    @Published var partnerTimeZone: TimeZone? = nil
+    private var partnerTZKey = ""
     @Published var serverFriends: [FriendInfo] = []
     @Published var couplePending: [CouplePending] = []
     @Published var partnerEvents: [OwnEvent] = []
@@ -437,6 +439,83 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         healthStore.execute(query)
     }
 
+
+    // Partner timezone from her coordinates (reverse geocode), cached.
+    func loadPartnerTimeZone() {
+        guard let pp = partner?.presence, let lat = pp.lat, let lon = pp.lon else { return }
+        let key = String(format: "%.1f,%.1f", lat, lon)
+        guard key != partnerTZKey else { return }
+        partnerTZKey = key
+        CLGeocoder().reverseGeocodeLocation(CLLocation(latitude: lat, longitude: lon)) { [weak self] marks, _ in
+            if let tz = marks?.first?.timeZone {
+                DispatchQueue.main.async { self?.partnerTimeZone = tz }
+            }
+        }
+    }
+    var partnerTimeText: String {
+        guard let tz = partnerTimeZone else { return "暂无" }
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; f.timeZone = tz
+        return f.string(from: Date())
+    }
+    // Sunrise/sunset (NOAA approximation) for a coordinate, in given timezone.
+    func sunTimes(lat: Double, lon: Double, tz: TimeZone) -> (rise: String, set: String, isNight: Bool)? {
+        let now = Date()
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
+        let dayOfYear = Double(cal.ordinality(of: .day, in: .year, for: now) ?? 1)
+        let lngHour = lon / 15.0
+        func calc(isRise: Bool) -> Double? {
+            let t = dayOfYear + ((isRise ? 6.0 : 18.0) - lngHour) / 24.0
+            let m = (0.9856 * t) - 3.289
+            var l = m + (1.916 * sin(m * .pi / 180)) + (0.020 * sin(2 * m * .pi / 180)) + 282.634
+            while l < 0 { l += 360 }; while l >= 360 { l -= 360 }
+            var ra = atan(0.91764 * tan(l * .pi / 180)) * 180 / .pi
+            while ra < 0 { ra += 360 }; while ra >= 360 { ra -= 360 }
+            ra += (floor(l / 90) * 90) - (floor(ra / 90) * 90)
+            ra /= 15.0
+            let sinDec = 0.39782 * sin(l * .pi / 180)
+            let cosDec = cos(asin(sinDec))
+            let cosH = (cos(90.833 * .pi / 180) - (sinDec * sin(lat * .pi / 180)))
+                / (cosDec * cos(lat * .pi / 180))
+            guard cosH >= -1, cosH <= 1 else { return nil }
+            var h = isRise ? 360 - acos(cosH) * 180 / .pi : acos(cosH) * 180 / .pi
+            h /= 15.0
+            let localMean = h + ra - (0.06571 * t) - 6.622
+            var ut = localMean - lngHour
+            while ut < 0 { ut += 24 }; while ut >= 24 { ut -= 24 }
+            return ut
+        }
+        guard let riseUT = calc(isRise: true), let setUT = calc(isRise: false) else { return nil }
+        let offset = Double(tz.secondsFromGMT(for: now)) / 3600.0
+        func fmt(_ ut: Double) -> String {
+            var v = ut + offset
+            while v < 0 { v += 24 }; while v >= 24 { v -= 24 }
+            return String(format: "%02d:%02d", Int(v), Int((v - floor(v)) * 60))
+        }
+        let nowLocal = Double(cal.component(.hour, from: now))
+            + Double(cal.component(.minute, from: now)) / 60.0
+        var riseLocal = riseUT + offset; while riseLocal < 0 { riseLocal += 24 }; while riseLocal >= 24 { riseLocal -= 24 }
+        var setLocal = setUT + offset; while setLocal < 0 { setLocal += 24 }; while setLocal >= 24 { setLocal -= 24 }
+        return (fmt(riseUT), fmt(setUT), nowLocal < riseLocal || nowLocal >= setLocal)
+    }
+    var mySunText: String {
+        guard let loc = location,
+              let s = sunTimes(lat: loc.coordinate.latitude, lon: loc.coordinate.longitude,
+                               tz: TimeZone.current) else { return "暂无" }
+        return "日出\(s.rise) 日落\(s.set)"
+    }
+    var partnerSunText: String {
+        guard let pp = partner?.presence, let lat = pp.lat, let lon = pp.lon,
+              let tz = partnerTimeZone,
+              let s = sunTimes(lat: lat, lon: lon, tz: tz) else { return "暂无" }
+        return "日出\(s.rise) 日落\(s.set) · \(s.isNight ? "天黑了" : "天亮着")"
+    }
+    var isNightHere: Bool {
+        if let loc = location,
+           let s = sunTimes(lat: loc.coordinate.latitude, lon: loc.coordinate.longitude,
+                            tz: TimeZone.current) { return s.isNight }
+        let h = Calendar.current.component(.hour, from: Date())
+        return h >= 19 || h < 6
+    }
     var displayStatus: String { isDriving ? "开车中" : myStatus }
     func setStatus(_ status: String) {
         myStatus = status
@@ -851,6 +930,7 @@ extension DeviceState {
                 self.groups = r.groups ?? []
                 self.checkPartnerAlerts()
                 self.syncWidgetData()
+                self.loadPartnerTimeZone()
                 if let ev = ev {
                     self.partnerEvents = ev.events.map {
                         OwnEvent(date: Date(timeIntervalSince1970: $0.at / 1000),
@@ -1202,6 +1282,7 @@ struct MapPage: View {
     @State private var satellite = false
     @State private var showPartnerCard = false
     @State private var showMyCard = false
+    @AppStorage("nightMapOn") private var nightMapOn = true
     @State private var showWatch = false
     @State private var showVideoCall = false
     @State private var showARFind = false
@@ -1267,6 +1348,7 @@ struct MapPage: View {
                     }
                 }
                 .mapStyle(satellite ? .hybrid : .standard)
+                .environment(\.colorScheme, (nightMapOn && device.isNightHere && !satellite) ? .dark : .light)
                 .ignoresSafeArea(edges: .top)
                 .onChange(of: device.location?.coordinate.latitude) { _, _ in
                     if !centeredOnce, let loc = device.location {
@@ -1512,6 +1594,13 @@ struct MapPage: View {
                         infoCard("手机型号", device.deviceModelText)
                         if let partner = device.partner {
                             infoCard("对方型号", partner.presence?.deviceModel ?? "暂无")
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        infoCard("我这边日出日落", device.mySunText)
+                        if device.partner != nil {
+                            infoCard("她那边几点", device.partnerTimeText)
+                            infoCard("她那边日出日落", device.partnerSunText)
                         }
                     }
                     if let partner = device.partner, let pp = partner.presence,
@@ -2993,6 +3082,7 @@ struct SettingsPage: View {
     @State private var appBgItem: PhotosPickerItem? = nil
     @State private var chatBgItem: PhotosPickerItem? = nil
     @State private var liveActivityOn = false
+    @AppStorage("nightMapOn") private var nightMapOn = true
     var body: some View {
         NavigationStack {
             Form {
@@ -3125,6 +3215,7 @@ struct SettingsPage: View {
                 }
                 Section("更多") {
                     NavigationLink("共享清单") { SharedListPage() }
+                    Toggle("地图夜晚自动变暗", isOn: $nightMapOn)
                     Button(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动") {
                         toggleLiveActivity()
                     }
@@ -3402,6 +3493,8 @@ struct PartnerCardPage: View {
                             infoCard("到家离家", device.partnerHomeText)
                             infoCard("状态", pp?.status ?? "暂无")
                             infoCard("手机型号", pp?.deviceModel ?? "暂无")
+                            infoCard("她那边几点", device.partnerTimeText)
+                            infoCard("她那边日出日落", device.partnerSunText)
                         }
                         if let pp = pp, let lat = pp.lat, let lon = pp.lon {
                             Button {
@@ -3794,6 +3887,7 @@ struct MyCardPage: View {
                         infoCard("网络", device.network)
                         infoCard("步数", device.stepsToday.map { "\($0) 步" } ?? "暂无")
                         infoCard("睡眠", device.sleepText ?? "暂无")
+                        infoCard("日出日落", device.mySunText)
                     }
                 }.padding(20)
             }
