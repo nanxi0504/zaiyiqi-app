@@ -12,7 +12,6 @@ import WidgetKit
 import PhotosUI
 import Speech
 import AVKit
-import AudioToolbox
 
 let pink = Color(red: 1.0, green: 0.36, blue: 0.54)
 let mint = Color(red: 0.85, green: 0.96, blue: 0.88)
@@ -876,9 +875,7 @@ struct MeResponse: Codable {
     var me: ServerUser; var partner: PartnerInfo?
     var friends: [FriendInfo]; var couplePending: [CouplePending]
     var groups: [GroupInfo]?
-    var ring: RingInfo?
 }
-struct RingInfo: Codable { var fromId: Int; var fromName: String; var at: Double }
 struct AuthResponse: Codable { var token: String; var id: Int; var name: String; var code: String }
 struct ChatMessage: Codable, Identifiable { var id: Int; var fromId: Int; var toId: Int; var text: String; var at: Double; var kind: String?; var seconds: Int?; var audio: String?; var readAt: Double?; var recalled: Bool?; var transcript: String?; var burnSeconds: Int? }
 struct MessagesResponse: Codable { var messages: [ChatMessage] }
@@ -1333,7 +1330,6 @@ struct MapPage: View {
     @State private var showWatch = false
     @State private var showVideoCall = false
     @State private var showARFind = false
-    @State private var showFindPhone = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -1476,7 +1472,6 @@ struct MapPage: View {
             .sheet(isPresented: $showWatch) { WatchTogetherPage(device: device) }
             .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
             .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
-            
         }
     }
 
@@ -1680,7 +1675,7 @@ struct MapPage: View {
                     }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
-                        smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindPhone = true }
+                        smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showBindPage = true }
                         ShareLink(item: device.emergencyText) {
                             Label("紧急求助", systemImage: "sos.circle.fill")
                                 .font(.subheadline.bold())
@@ -1717,16 +1712,9 @@ struct MapPage: View {
 
 
 // MARK: - AR find partner: camera + floating avatar bubble + arrow to her bearing
-final class CameraPreviewView: UIView {
-    var previewLayer: AVCaptureVideoPreviewLayer?
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        previewLayer?.frame = bounds
-    }
-}
 struct CameraPreview: UIViewRepresentable {
-    func makeUIView(context: Context) -> CameraPreviewView {
-        let view = CameraPreviewView(frame: .zero)
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
         view.backgroundColor = .black
         let session = AVCaptureSession()
         session.sessionPreset = .high
@@ -1736,19 +1724,19 @@ struct CameraPreview: UIViewRepresentable {
         }
         let layer = AVCaptureVideoPreviewLayer(session: session)
         layer.videoGravity = .resizeAspectFill
-        layer.frame = UIScreen.main.bounds
         view.layer.addSublayer(layer)
-        view.previewLayer = layer
         context.coordinator.session = session
+        context.coordinator.layer = layer
         DispatchQueue.global(qos: .userInitiated).async { session.startRunning() }
         return view
     }
-    func updateUIView(_ view: CameraPreviewView, context: Context) {
-        view.previewLayer?.frame = view.bounds
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.layer?.frame = view.bounds
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
     final class Coordinator {
         var session: AVCaptureSession?
+        var layer: AVCaptureVideoPreviewLayer?
         deinit { session?.stopRunning() }
     }
 }
@@ -1808,9 +1796,10 @@ struct ARFindPage: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                CameraPreview().ignoresSafeArea()
-                if !cameraOK {
-                    Color.black.opacity(0.55).ignoresSafeArea()
+                if cameraOK {
+                    CameraPreview().ignoresSafeArea()
+                } else {
+                    Color.black.ignoresSafeArea()
                     VStack(spacing: 12) {
                         Image(systemName: "camera.fill").font(.largeTitle).foregroundColor(.white)
                         Text("开相机才能 AR 找人").foregroundColor(.white).font(.headline)
