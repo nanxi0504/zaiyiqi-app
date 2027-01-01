@@ -4,7 +4,6 @@ import CoreLocation
 import CoreMotion
 import Network
 import HealthKit
-import ActivityKit
 import UIKit
 import AVFoundation
 
@@ -62,8 +61,19 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var homeCoordinate: CLLocationCoordinate2D? = nil
     @Published var anniversary: Date? = nil
     let openedAt = Date()
-    @Published var isBound = false   // true only after real partner binding via backend
     @Published var friends: [FriendItem] = []
+    // Backend account + real partner/friend data (nil/empty until server says so)
+    @Published var account: ServerUser? = nil
+    @Published var partner: PartnerInfo? = nil
+    @Published var serverFriends: [FriendInfo] = []
+    @Published var couplePending: [CouplePending] = []
+    @Published var partnerEvents: [OwnEvent] = []
+    @Published var visibility: String = "精准位置"
+    var isBound: Bool { partner != nil }
+    private var token: String? = nil
+    private var lastPresenceUpload: Date? = nil
+    private var syncTimer: Timer? = nil
+    static let apiBase = "https://she-backend.nanxi040504.workers.dev"
 
     private let manager = CLLocationManager()
     private let pedometer = CMPedometer()
@@ -113,6 +123,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         requestSleep()
         startPedometer()
         startActivity()
+        if token != nil { startSync() }
     }
 
     // MARK: stored own data
@@ -139,6 +150,12 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
            let decoded = try? JSONDecoder().decode([FriendItem].self, from: data) {
             friends = decoded
         }
+        visibility = d.string(forKey: "visibility") ?? "精准位置"
+        token = d.string(forKey: "apiToken")
+        if let data = d.data(forKey: "account"),
+           let decoded = try? JSONDecoder().decode(ServerUser.self, from: data) {
+            account = decoded
+        }
         if d.object(forKey: "unlockRecordStart") == nil {
             d.set(Date(), forKey: "unlockRecordStart")
         }
@@ -153,6 +170,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
             self.events.insert(OwnEvent(date: Date(), icon: icon, title: title, detail: detail), at: 0)
             self.saveEvents()
         }
+        uploadEvent(icon: icon, title: title, detail: detail)
     }
     func addFriend(name: String, code: String) {
         let n = name.trimmingCharacters(in: .whitespaces)
@@ -168,12 +186,14 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         UserDefaults.standard.set(c.latitude, forKey: "homeLat")
         UserDefaults.standard.set(c.longitude, forKey: "homeLon")
         addEvent(icon: "house.fill", title: "设置了家的位置", detail: placeName)
+        uploadPresence(force: true)
     }
     func clearHome() {
         homeCoordinate = nil
         UserDefaults.standard.removeObject(forKey: "homeLat")
         UserDefaults.standard.removeObject(forKey: "homeLon")
         addEvent(icon: "house.slash", title: "取消了家的位置", detail: "本机记录")
+        uploadPresence(force: true)
     }
     // How long at current place: walk track points backwards while within 200m of now.
     var stayDurationText: String {
@@ -237,6 +257,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
            lastLockState != nil { return }
         lastLockState = locked
         lastLockEventAt = Date()
+        uploadPresence(force: true)
         if locked {
             addEvent(icon: "lock.fill", title: "锁屏了", detail: "本机记录 · 关闭屏幕")
         } else {
@@ -296,7 +317,12 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     func setStatus(_ status: String) {
         myStatus = status
         UserDefaults.standard.set(status, forKey: "myStatus")
-        syncWidgetData()
+        uploadPresence(force: true)
+    }
+    func setVisibility(_ v: String) {
+        visibility = v
+        UserDefaults.standard.set(v, forKey: "visibility")
+        uploadPresence(force: true)
     }
     func setNearbyAlert(_ on: Bool) {
         nearbyAlertOn = on
@@ -352,13 +378,6 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         let lat = loc.coordinate.latitude, lon = loc.coordinate.longitude
         return "我需要帮助，我在\(placeName)。位置：https://maps.apple.com/?ll=\(lat),\(lon)"
     }
-    func syncWidgetData() {
-        let d = UserDefaults(suiteName: "group.com.nanxi.zaiyiqi")
-        d?.set(placeName, forKey: "widgetPlace")
-        d?.set(battery ?? -1, forKey: "widgetBattery")
-        d?.set(displayStatus, forKey: "widgetStatus")
-        d?.set(Date(), forKey: "widgetUpdatedAt")
-    }
     private func recordTrack(_ loc: CLLocation) {
         if let last = trackPoints.last {
             let moved = loc.distance(from: CLLocation(latitude: last.lat, longitude: last.lon))
@@ -390,6 +409,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @objc private func batteryChanged() {
         let wasCharging = charging
         refreshBattery()
+        uploadPresence(force: true)
         if charging && !wasCharging {
             addEvent(icon: "battery.100.bolt", title: "开始充电",
                      detail: battery.map { "电量 \($0)%" } ?? "")
@@ -442,7 +462,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         lastLocationAt = loc.timestamp
         preciseLocation = m.accuracyAuthorization == .fullAccuracy
         recordTrack(loc)
-        syncWidgetData()
+        uploadPresence(force: false)
         speedKmh = loc.speed > 0 ? Int((loc.speed * 3.6).rounded()) : 0
         // Driving only when speed stays at car level, not a single GPS spike.
         if speedKmh > 15 {
@@ -502,6 +522,218 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
             }
             DispatchQueue.main.async { self?.weatherText = "\(desc) \(Int(temp.rounded()))°" }
         }.resume()
+    }
+}
+
+
+// MARK: - Backend API (she-backend Worker + D1). Real data only.
+struct ServerUser: Codable, Identifiable { var id: Int; var name: String; var code: String }
+struct PresenceInfo: Codable {
+    var lat: Double?; var lon: Double?; var place: String?; var battery: Int?
+    var charging: Bool?; var network: String?; var steps: Int?
+    var locked: Bool?; var lastUnlockAt: Double?; var lastLockAt: Double?
+    var status: String?; var updatedAt: Double?; var homeLat: Double?; var homeLon: Double?
+}
+struct FriendInfo: Codable, Identifiable {
+    var id: Int; var name: String; var code: String
+    var status: String; var incoming: Bool; var presence: PresenceInfo?
+}
+struct PartnerInfo: Codable { var id: Int; var name: String; var code: String; var presence: PresenceInfo? }
+struct CouplePending: Codable, Identifiable { var id: Int; var name: String; var code: String; var incoming: Bool }
+struct MeResponse: Codable {
+    var me: ServerUser; var partner: PartnerInfo?
+    var friends: [FriendInfo]; var couplePending: [CouplePending]
+}
+struct AuthResponse: Codable { var token: String; var id: Int; var name: String; var code: String }
+struct ChatMessage: Codable, Identifiable { var id: Int; var fromId: Int; var toId: Int; var text: String; var at: Double }
+struct MessagesResponse: Codable { var messages: [ChatMessage] }
+struct PartnerEventDTO: Codable { var icon: String; var title: String; var detail: String; var at: Double }
+struct PartnerEventsResponse: Codable { var events: [PartnerEventDTO] }
+struct OkResponse: Codable { var ok: Bool?; var status: String? }
+struct ApiErrorDTO: Codable { var error: String? }
+
+extension DeviceState {
+    func api<T: Decodable>(_ path: String, method: String = "GET",
+                           body: [String: Any]? = nil) async throws -> T {
+        var req = URLRequest(url: URL(string: DeviceState.apiBase + path)!)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        if let token = token { req.setValue("Bearer \(token)", forHTTPHeaderField: "authorization") }
+        if let body = body {
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status >= 400 {
+            let msg = (try? JSONDecoder().decode(ApiErrorDTO.self, from: data))?.error ?? "服务器出错"
+            throw NSError(domain: "she", code: status,
+                          userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func saveAuth(_ r: AuthResponse) {
+        token = r.token
+        account = ServerUser(id: r.id, name: r.name, code: r.code)
+        UserDefaults.standard.set(r.token, forKey: "apiToken")
+        if let data = try? JSONEncoder().encode(account) {
+            UserDefaults.standard.set(data, forKey: "account")
+        }
+        startSync()
+        uploadPresence(force: true)
+    }
+    func register(name: String, password: String) async -> String? {
+        do {
+            let r: AuthResponse = try await api("/api/register", method: "POST",
+                body: ["name": name, "password": password])
+            await MainActor.run { saveAuth(r) }
+            return nil
+        } catch { return error.localizedDescription }
+    }
+    func login(code: String, password: String) async -> String? {
+        do {
+            let r: AuthResponse = try await api("/api/login", method: "POST",
+                body: ["code": code, "password": password])
+            await MainActor.run { saveAuth(r) }
+            return nil
+        } catch { return error.localizedDescription }
+    }
+    func logout() {
+        token = nil; account = nil; partner = nil
+        serverFriends = []; couplePending = []; partnerEvents = []
+        UserDefaults.standard.removeObject(forKey: "apiToken")
+        UserDefaults.standard.removeObject(forKey: "account")
+        syncTimer?.invalidate(); syncTimer = nil
+    }
+
+    func startSync() {
+        syncTimer?.invalidate()
+        Task { await refreshMe() }
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            Task { await self.refreshMe() }
+            self.uploadPresence(force: false)
+        }
+    }
+    func refreshMe() async {
+        guard token != nil else { return }
+        do {
+            let r: MeResponse = try await api("/api/me")
+            let ev: PartnerEventsResponse? = r.partner == nil ? nil
+                : try? await api("/api/partner/events")
+            await MainActor.run {
+                self.account = r.me
+                self.partner = r.partner
+                self.serverFriends = r.friends
+                self.couplePending = r.couplePending
+                if let ev = ev {
+                    self.partnerEvents = ev.events.map {
+                        OwnEvent(date: Date(timeIntervalSince1970: $0.at / 1000),
+                                 icon: $0.icon, title: $0.title, detail: $0.detail)
+                    }
+                } else if r.partner == nil {
+                    self.partnerEvents = []
+                }
+            }
+        } catch { /* keep last real data, never invent */ }
+    }
+
+    func uploadPresence(force: Bool) {
+        guard token != nil else { return }
+        if !force, let last = lastPresenceUpload,
+           Date().timeIntervalSince(last) < 20 { return }
+        lastPresenceUpload = Date()
+        var body: [String: Any] = [
+            "place": placeName, "charging": charging, "network": network,
+            "locked": lastLockState ?? !UIApplication.shared.isProtectedDataAvailable,
+            "status": displayStatus, "visibility": visibility,
+        ]
+        if let loc = location { body["lat"] = loc.coordinate.latitude; body["lon"] = loc.coordinate.longitude }
+        if let battery = battery { body["battery"] = battery }
+        if let steps = stepsToday { body["steps"] = steps }
+        if let home = homeCoordinate {
+            body["homeLat"] = home.latitude; body["homeLon"] = home.longitude
+        } else {
+            body["homeLat"] = NSNull(); body["homeLon"] = NSNull()
+        }
+        Task { let _: OkResponse? = try? await api("/api/presence", method: "POST", body: body) }
+    }
+    func uploadEvent(icon: String, title: String, detail: String) {
+        guard token != nil else { return }
+        let item: [String: Any] = ["icon": icon, "title": title, "detail": detail,
+                                   "at": Date().timeIntervalSince1970 * 1000]
+        Task { let _: OkResponse? = try? await api("/api/events", method: "POST", body: ["items": [item]]) }
+    }
+
+    func addFriendByCode(_ code: String) async -> String? {
+        do {
+            let _: OkResponse = try await api("/api/friends/add", method: "POST", body: ["code": code])
+            await refreshMe(); return nil
+        } catch { return error.localizedDescription }
+    }
+    func acceptFriend(_ id: Int) async {
+        let _: OkResponse? = try? await api("/api/friends/accept", method: "POST", body: ["id": id])
+        await refreshMe()
+    }
+    func requestCouple(_ id: Int) async -> String? {
+        do {
+            let _: OkResponse = try await api("/api/couple/request", method: "POST", body: ["id": id])
+            await refreshMe(); return nil
+        } catch { return error.localizedDescription }
+    }
+    func acceptCouple(_ id: Int) async {
+        let _: OkResponse? = try? await api("/api/couple/accept", method: "POST", body: ["id": id])
+        await refreshMe()
+    }
+    func unbindCouple() async {
+        let _: OkResponse? = try? await api("/api/couple/unbind", method: "POST", body: [:])
+        await refreshMe()
+    }
+    func fetchMessages(withId: Int) async -> [ChatMessage] {
+        let r: MessagesResponse? = try? await api("/api/messages?withId=\(withId)")
+        return r?.messages ?? []
+    }
+    func sendMessage(toId: Int, text: String) async -> Bool {
+        let r: OkResponse? = try? await api("/api/messages", method: "POST",
+                                            body: ["toId": toId, "text": text])
+        return r != nil
+    }
+
+    // Partner display helpers (real server data, 暂无 when missing)
+    var partnerScreenText: String {
+        guard let p = partner?.presence, let locked = p.locked else { return "暂无" }
+        if locked {
+            if let t = p.lastLockAt {
+                return "锁屏中 · \(timeText(Date(timeIntervalSince1970: t / 1000))) 锁的"
+            }
+            return "锁屏中"
+        }
+        if let t = p.lastUnlockAt {
+            return "正在使用 · \(timeText(Date(timeIntervalSince1970: t / 1000))) 解锁"
+        }
+        return "正在使用"
+    }
+    var partnerLastOnlineText: String {
+        guard let t = partner?.presence?.updatedAt else { return "暂无" }
+        let date = Date(timeIntervalSince1970: t / 1000)
+        let mins = Int(Date().timeIntervalSince(date) / 60)
+        if mins < 2 { return "刚刚在线" }
+        if mins < 60 { return "\(mins) 分钟前在线" }
+        return "\(timeText(date)) 在线"
+    }
+    var partnerDistanceText: String? {
+        guard let loc = location, let p = partner?.presence,
+              let lat = p.lat, let lon = p.lon else { return nil }
+        let d = loc.distance(from: CLLocation(latitude: lat, longitude: lon))
+        return d < 1000 ? "相距 \(Int(d)) 米" : String(format: "相距 %.1f 公里", d / 1000)
+    }
+    var partnerHomeText: String {
+        guard let p = partner?.presence, let lat = p.lat, let lon = p.lon,
+              let hLat = p.homeLat, let hLon = p.homeLon else { return "暂无" }
+        let d = CLLocation(latitude: lat, longitude: lon)
+            .distance(from: CLLocation(latitude: hLat, longitude: hLon))
+        if d <= 200 { return "在家" }
+        return d < 1000 ? "离家 \(Int(d)) 米" : String(format: "离家 %.1f 公里", d / 1000)
     }
 }
 
@@ -605,13 +837,11 @@ struct MapPage: View {
     @State private var camera: MapCameraPosition = .automatic
     @State private var expanded = false
     @State private var dragOffset: CGFloat = 0
-    @State private var visibility = "精准位置"
     @State private var showBindPage = false
     @State private var showAnniversaryPicker = false
     @State private var anniversaryDraft = Date()
     @State private var centeredOnce = false
     @State private var showTrack = false
-    @State private var liveActivityOn = false
     @State private var showSettings = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
@@ -644,6 +874,27 @@ struct MapPage: View {
                                 label: "我" + (device.battery.map { " \($0)%" } ?? ""),
                                 color: pink)
                                 .onTapGesture { zoom(to: loc.coordinate) }
+                        }
+                    }
+                    if let partner = device.partner, let pp = partner.presence,
+                       let lat = pp.lat, let lon = pp.lon {
+                        let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                        Annotation(partner.name, coordinate: coord) {
+                            personBubble(initial: String(partner.name.prefix(1)),
+                                label: partner.name + (pp.battery.map { " \($0)%" } ?? ""),
+                                color: Color(red: 0.45, green: 0.85, blue: 0.55))
+                                .onTapGesture { zoom(to: coord) }
+                        }
+                    }
+                    ForEach(device.serverFriends.filter { $0.status == "accepted" && $0.id != device.partner?.id }) { f in
+                        if let pp = f.presence, let lat = pp.lat, let lon = pp.lon {
+                            let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                            Annotation(f.name, coordinate: coord) {
+                                personBubble(initial: String(f.name.prefix(1)),
+                                    label: f.name + (pp.battery.map { " \($0)%" } ?? ""),
+                                    color: Color(red: 0.35, green: 0.65, blue: 0.95))
+                                    .onTapGesture { zoom(to: coord) }
+                            }
                         }
                     }
                 }
@@ -713,28 +964,6 @@ struct MapPage: View {
         }
     }
 
-    func toggleLiveActivity() {
-        if liveActivityOn {
-            liveActivityOn = false
-            Task {
-                for activity in Activity<SheActivityAttributes>.activities {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                }
-            }
-        } else {
-            let state = SheActivityAttributes.ContentState(
-                place: device.placeName,
-                battery: device.battery ?? -1,
-                status: device.displayStatus)
-            do {
-                _ = try Activity.request(attributes: SheActivityAttributes(),
-                                         content: ActivityContent(state: state, staleDate: nil))
-                liveActivityOn = true
-            } catch {
-                liveActivityOn = false
-            }
-        }
-    }
 
     var permissionBanner: some View {
         Button {
@@ -777,8 +1006,12 @@ struct MapPage: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("佘").font(.headline.bold()).foregroundColor(pink)
-                Text("还没绑定对方").font(.system(size: 26, weight: .bold))
-                Text("我在\(device.placeName)").font(.caption).foregroundColor(.secondary)
+                Text(device.partner.map { "和\($0.name)绑定中" } ?? "还没绑定对方")
+                    .font(.system(size: 26, weight: .bold))
+                Text(device.partner == nil
+                     ? "我在\(device.placeName)"
+                     : "\(device.partnerDistanceText ?? "对方位置暂无") · \(device.partnerScreenText)")
+                    .font(.caption).foregroundColor(.secondary)
                 Text(accuracyLine).font(.caption2).foregroundColor(.secondary)
             }
             Spacer()
@@ -788,7 +1021,8 @@ struct MapPage: View {
                     HStack(spacing: 6) {
                         headerAvatar("我", pink)
                         BeatingHeart(size: 24)
-                        headerAvatar("她", Color(red: 0.45, green: 0.85, blue: 0.55))
+                        headerAvatar(String((device.partner?.name ?? "她").prefix(1)),
+                                     Color(red: 0.45, green: 0.85, blue: 0.55))
                     }
                     ECGLine().frame(width: 110, height: 24)
                 }
@@ -830,7 +1064,8 @@ struct MapPage: View {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 8) {
                             Text("我").font(.title3.bold())
-                            Text("还没绑定对方").font(.caption.bold()).foregroundColor(pink)
+                            Text(device.partner.map { "情侣 · \($0.name)" } ?? "还没绑定对方")
+                                .font(.caption.bold()).foregroundColor(pink)
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(pink.opacity(0.12)).clipShape(Capsule())
                         }
@@ -935,7 +1170,33 @@ struct FeedPage: View {
                 VStack(alignment: .leading, spacing: 14) {
                     WhoPicker(who: $who)
                     if who == "对方的" {
-                        NotBoundView(what: "动态")
+                        if device.partner == nil {
+                            NotBoundView(what: "动态")
+                        } else {
+                            DateStrip(selected: $day)
+                            let pEvents = device.partnerEvents
+                                .filter { Calendar.current.isDate($0.date, inSameDayAs: day) }
+                                .sorted { $0.date > $1.date }
+                            if pEvents.isEmpty {
+                                EmptyState(icon: "clock", text: "对方这天暂无记录")
+                            }
+                            ForEach(pEvents) { e in
+                                HStack(spacing: 14) {
+                                    Image(systemName: e.icon).font(.title3).foregroundColor(pink)
+                                        .frame(width: 52, height: 52).background(pink.opacity(0.1))
+                                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(e.title).font(.headline)
+                                        if !e.detail.isEmpty {
+                                            Text(e.detail).font(.caption).foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(timeText(e.date)).font(.caption).foregroundColor(.secondary)
+                                }
+                                .padding(14).background(.white).clipShape(RoundedRectangle(cornerRadius: 20))
+                            }
+                        }
                     } else {
                         DateStrip(selected: $day)
                         Text("本机自记：解锁、锁屏、打开佘、充电、到达。软件被系统关掉期间的锁屏/解锁记不到，不会补编。")
@@ -982,7 +1243,23 @@ struct ReportPage: View {
                 VStack(alignment: .leading, spacing: 14) {
                     WhoPicker(who: $who)
                     if who == "对方的" {
-                        NotBoundView(what: "报告")
+                        if let partner = device.partner {
+                            let pp = partner.presence
+                            card("\(partner.name)的手机", device.partnerScreenText)
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                                infoCard("最后在线", device.partnerLastOnlineText)
+                                infoCard("对方电量", (pp?.battery.map { "\($0)%" } ?? "暂无")
+                                         + ((pp?.charging ?? false) ? " · 充电中" : ""))
+                                infoCard("对方在哪", pp?.place ?? "暂无")
+                                infoCard("相距", device.partnerDistanceText ?? "暂无")
+                                infoCard("对方步数", pp?.steps.map { "\($0) 步" } ?? "暂无")
+                                infoCard("对方网络", pp?.network ?? "暂无")
+                                infoCard("到家离家（情侣互看）", device.partnerHomeText)
+                                infoCard("对方状态", pp?.status ?? "暂无")
+                            }
+                        } else {
+                            NotBoundView(what: "报告")
+                        }
                     } else {
                         DateStrip(selected: $day)
                         card("我的步数", daySteps.map { "\($0) 步" } ?? "暂无")
@@ -1034,27 +1311,45 @@ struct ReportPage: View {
     }
 }
 
-// MARK: - Chat: couple pinned (not bound yet), friends empty
+// MARK: - Chat: couple pinned, real messages via backend
 struct ChatListPage: View {
     @ObservedObject var device: DeviceState
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    NavigationLink { BindPage(device: device) } label: {
-                        HStack(spacing: 12) {
-                            ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 52, height: 52)
-                                Image(systemName: "heart.fill").foregroundColor(.white) }
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text("情侣").font(.headline)
-                                    Text("置顶").font(.caption2.bold()).foregroundColor(pink)
-                                        .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(pink.opacity(0.12)).clipShape(Capsule())
+                    if let partner = device.partner {
+                        NavigationLink { ChatPage(device: device, otherId: partner.id, otherName: partner.name) } label: {
+                            HStack(spacing: 12) {
+                                ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 52, height: 52)
+                                    Text(String(partner.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(partner.name).font(.headline)
+                                        Text("置顶").font(.caption2.bold()).foregroundColor(pink)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(pink.opacity(0.12)).clipShape(Capsule())
+                                    }
+                                    Text(device.partnerScreenText).font(.caption).foregroundColor(.secondary)
                                 }
-                                Text("还没绑定对方，点这里绑定").font(.caption).foregroundColor(.secondary)
-                            }
-                        }.padding(.vertical, 4)
+                            }.padding(.vertical, 4)
+                        }
+                    } else {
+                        NavigationLink { BindPage(device: device) } label: {
+                            HStack(spacing: 12) {
+                                ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 52, height: 52)
+                                    Image(systemName: "heart.fill").foregroundColor(.white) }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text("情侣").font(.headline)
+                                        Text("置顶").font(.caption2.bold()).foregroundColor(pink)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(pink.opacity(0.12)).clipShape(Capsule())
+                                    }
+                                    Text("还没绑定对方，点这里绑定").font(.caption).foregroundColor(.secondary)
+                                }
+                            }.padding(.vertical, 4)
+                        }
                     }
                 } header: { Text("置顶") }
                 Section {
@@ -1070,22 +1365,193 @@ struct ChatListPage: View {
                     }
                 } header: { Text("语音") }
                 Section {
-                    if device.friends.isEmpty {
-                        NavigationLink { AddFriendPage(device: device) } label: {
-                            Label("加好友", systemImage: "person.badge.plus")
+                    if device.account == nil {
+                        NavigationLink { AccountPage(device: device) } label: {
+                            Label("注册 / 登录账号", systemImage: "person.crop.circle.badge.plus")
                         }
-                    } else {
-                        ForEach(device.friends) { f in
+                    }
+                    ForEach(device.serverFriends) { f in
+                        if f.status == "accepted" {
+                            NavigationLink { ChatPage(device: device, otherId: f.id, otherName: f.name) } label: {
+                                friendRow(f)
+                            }
+                        } else if f.incoming {
                             HStack(spacing: 12) {
-                                ZStack { Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55)).frame(width: 44, height: 44)
-                                    Text(String(f.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
-                                Text(f.name).font(.headline)
-                            }.padding(.vertical, 2)
+                                friendRow(f)
+                                Spacer()
+                                Button("同意") { Task { await device.acceptFriend(f.id) } }
+                                    .font(.subheadline.bold()).foregroundColor(.white)
+                                    .padding(.horizontal, 14).padding(.vertical, 7)
+                                    .background(pink).clipShape(Capsule())
+                            }
+                        } else {
+                            HStack(spacing: 12) {
+                                friendRow(f)
+                                Spacer()
+                                Text("等对方同意").font(.caption).foregroundColor(.secondary)
+                            }
                         }
+                    }
+                    NavigationLink { AddFriendPage(device: device) } label: {
+                        Label("加好友", systemImage: "person.badge.plus")
                     }
                 } header: { Text("好友") }
             }
             .navigationTitle("聊天")
+            .refreshable { await device.refreshMe() }
+        }
+    }
+    func friendRow(_ f: FriendInfo) -> some View {
+        HStack(spacing: 12) {
+            ZStack { Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55)).frame(width: 44, height: 44)
+                Text(String(f.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(f.name).font(.headline)
+                if let place = f.presence?.place {
+                    Text(place).font(.caption).foregroundColor(.secondary)
+                }
+            }
+        }.padding(.vertical, 2)
+    }
+}
+
+struct ChatPage: View {
+    @ObservedObject var device: DeviceState
+    let otherId: Int
+    let otherName: String
+    @State private var messages: [ChatMessage] = []
+    @State private var draft = ""
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 10) {
+                        if messages.isEmpty {
+                            EmptyState(icon: "bubble.left", text: "暂无消息，发第一条吧")
+                        }
+                        ForEach(messages) { m in
+                            HStack {
+                                if m.fromId == device.account?.id { Spacer() }
+                                VStack(alignment: m.fromId == device.account?.id ? .trailing : .leading, spacing: 2) {
+                                    Text(m.text)
+                                        .padding(.horizontal, 14).padding(.vertical, 10)
+                                        .background(m.fromId == device.account?.id
+                                                    ? pink : Color.gray.opacity(0.15))
+                                        .foregroundColor(m.fromId == device.account?.id ? .white : .primary)
+                                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                                    Text(timeText(Date(timeIntervalSince1970: m.at / 1000)))
+                                        .font(.caption2).foregroundColor(.secondary)
+                                }
+                                if m.fromId != device.account?.id { Spacer() }
+                            }.id(m.id)
+                        }
+                    }.padding(16)
+                }
+                .onChange(of: messages.count) { _, _ in
+                    if let last = messages.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+            }
+            HStack(spacing: 10) {
+                TextField("发消息给\(otherName)", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                Button("发送") { send() }
+                    .font(.headline).foregroundColor(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 9)
+                    .background(pink).clipShape(Capsule())
+                    .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+            }.padding(12)
+        }
+        .background(pageBg)
+        .navigationTitle(otherName)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            while !Task.isCancelled {
+                messages = await device.fetchMessages(withId: otherId)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+    }
+    func send() {
+        let text = draft.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return }
+        draft = ""
+        Task {
+            if await device.sendMessage(toId: otherId, text: text) {
+                messages = await device.fetchMessages(withId: otherId)
+            }
+        }
+    }
+}
+
+struct AccountPage: View {
+    @ObservedObject var device: DeviceState
+    @State private var mode = "注册"
+    @State private var name = ""
+    @State private var code = ""
+    @State private var password = ""
+    @State private var errorText: String? = nil
+    @State private var busy = false
+    var body: some View {
+        Form {
+            if let account = device.account {
+                Section("我的账号") {
+                    HStack { Text("名字"); Spacer(); Text(account.name).foregroundColor(.secondary) }
+                    HStack {
+                        Text("我的佘号"); Spacer()
+                        Text(account.code).font(.headline).foregroundColor(pink)
+                    }
+                    Text("把佘号告诉对方，对方加好友时填这个号")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                Section {
+                    Button("退出登录", role: .destructive) { device.logout() }
+                }
+            } else {
+                Section {
+                    Picker("方式", selection: $mode) {
+                        Text("注册").tag("注册")
+                        Text("登录").tag("登录")
+                    }.pickerStyle(.segmented)
+                }
+                Section(mode == "注册" ? "注册新账号" : "登录已有账号") {
+                    if mode == "注册" {
+                        TextField("你的名字", text: $name)
+                    } else {
+                        TextField("佘号", text: $code)
+                            .textInputAutocapitalization(.characters)
+                    }
+                    SecureField("密码（至少 4 位）", text: $password)
+                }
+                Section {
+                    Button(busy ? "处理中" : mode) { submit() }
+                        .font(.headline).disabled(busy)
+                    if let errorText = errorText {
+                        Text(errorText).foregroundColor(.red).font(.subheadline)
+                    }
+                } footer: {
+                    Text(mode == "注册"
+                         ? "注册好会给你一个佘号，记好佘号和密码，换手机登录用"
+                         : "用注册时的佘号和密码登录")
+                }
+            }
+        }
+        .navigationTitle("账号")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+    func submit() {
+        busy = true; errorText = nil
+        Task {
+            let err: String?
+            if mode == "注册" {
+                err = await device.register(name: name.trimmingCharacters(in: .whitespaces),
+                                            password: password)
+            } else {
+                err = await device.login(code: code.trimmingCharacters(in: .whitespaces),
+                                         password: password)
+            }
+            await MainActor.run { busy = false; errorText = err }
         }
     }
 }
@@ -1094,79 +1560,177 @@ struct BindPage: View {
     @ObservedObject var device: DeviceState
     var body: some View {
         List {
-            Section {
-                if device.friends.isEmpty {
-                    EmptyState(icon: "person.2.slash", text: "暂无好友，先加好友，再从好友里选一个人绑定情侣")
-                } else {
-                    ForEach(device.friends) { f in
-                        NavigationLink { BindConfirmPage(friend: f) } label: {
+            if device.account == nil {
+                Section {
+                    NavigationLink { AccountPage(device: device) } label: {
+                        Label("先注册 / 登录账号", systemImage: "person.crop.circle.badge.plus")
+                            .font(.headline)
+                    }
+                    Text("两个人都要注册账号、互加好友，才能绑定情侣")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            } else if let partner = device.partner {
+                Section("已绑定") {
+                    HStack(spacing: 12) {
+                        ZStack { Circle().fill(pink).frame(width: 52, height: 52)
+                            Text(String(partner.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("和\(partner.name)绑定中").font(.headline)
+                            Text(device.partnerScreenText).font(.caption).foregroundColor(.secondary)
+                        }
+                    }.padding(.vertical, 4)
+                    Button("解除绑定", role: .destructive) {
+                        Task { await device.unbindCouple() }
+                    }
+                }
+            } else {
+                if !device.couplePending.isEmpty {
+                    Section("绑定申请") {
+                        ForEach(device.couplePending) { c in
                             HStack(spacing: 12) {
                                 ZStack { Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55)).frame(width: 48, height: 48)
-                                    Text(String(f.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
+                                    Text(String(c.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(f.name).font(.headline)
-                                    Text("选她绑定情侣").font(.caption).foregroundColor(.secondary)
+                                    Text(c.name).font(.headline)
+                                    Text(c.incoming ? "想和你绑定情侣" : "已发出，等对方确认")
+                                        .font(.caption).foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: "heart.fill").foregroundColor(pink)
+                                if c.incoming {
+                                    Button("同意绑定") { Task { await device.acceptCouple(c.id) } }
+                                        .font(.subheadline.bold()).foregroundColor(.white)
+                                        .padding(.horizontal, 14).padding(.vertical, 8)
+                                        .background(pink).clipShape(Capsule())
+                                }
                             }.padding(.vertical, 4)
                         }
                     }
                 }
-            } header: { Text("已添加好友") }
-            Section {
-                NavigationLink { AddFriendPage(device: device) } label: {
-                    Label("加好友", systemImage: "person.badge.plus").font(.headline)
+                Section {
+                    let accepted = device.serverFriends.filter { $0.status == "accepted" }
+                    if accepted.isEmpty {
+                        EmptyState(icon: "person.2.slash",
+                                   text: "暂无好友，先加好友，对方同意后从好友里选她绑定情侣")
+                    } else {
+                        ForEach(accepted) { f in
+                            NavigationLink { BindConfirmPage(device: device, friend: f) } label: {
+                                HStack(spacing: 12) {
+                                    ZStack { Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55)).frame(width: 48, height: 48)
+                                        Text(String(f.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(f.name).font(.headline)
+                                        Text("选她绑定情侣").font(.caption).foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "heart.fill").foregroundColor(pink)
+                                }.padding(.vertical, 4)
+                            }
+                        }
+                    }
+                } header: { Text("已添加好友") }
+                Section {
+                    NavigationLink { AddFriendPage(device: device) } label: {
+                        Label("加好友", systemImage: "person.badge.plus").font(.headline)
+                    }
+                    if let account = device.account {
+                        HStack {
+                            Text("我的佘号")
+                            Spacer()
+                            Text(account.code).font(.headline).foregroundColor(pink)
+                        }
+                    }
                 }
             }
         }
         .background(pageBg)
         .navigationTitle("绑定对方")
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await device.refreshMe() }
+        .onAppear { Task { await device.refreshMe() } }
     }
 }
 
 struct AddFriendPage: View {
     @ObservedObject var device: DeviceState
     @Environment(\.dismiss) var dismiss
-    @State private var name = ""
     @State private var code = ""
+    @State private var errorText: String? = nil
+    @State private var sent = false
     var body: some View {
         Form {
-            Section("好友") {
-                TextField("好友名字", text: $name)
-                TextField("对方的佘号/邀请码", text: $code)
-            }
-            Section {
-                Button("添加好友") {
-                    device.addFriend(name: name, code: code)
-                    dismiss()
-                }.font(.headline)
-                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
-            } footer: {
-                Text("对方也要装佘。加好后回到绑定页，从好友里选她绑定情侣。")
+            if device.account == nil {
+                Section {
+                    NavigationLink { AccountPage(device: device) } label: {
+                        Label("先注册 / 登录账号", systemImage: "person.crop.circle.badge.plus")
+                    }
+                }
+            } else {
+                Section("好友的佘号") {
+                    TextField("填对方的佘号", text: $code)
+                        .textInputAutocapitalization(.characters)
+                    if let account = device.account {
+                        Text("我的佘号是 \(account.code)，把这个号告诉对方")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                Section {
+                    Button(sent ? "已发出，等对方同意" : "添加好友") { submit() }
+                        .font(.headline)
+                        .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty || sent)
+                    if let errorText = errorText {
+                        Text(errorText).foregroundColor(.red).font(.subheadline)
+                    }
+                } footer: {
+                    Text("对方也要装佘并注册。对方同意后，你们就是好友，再从好友里选她绑定情侣。")
+                }
             }
         }
         .navigationTitle("加好友")
         .navigationBarTitleDisplayMode(.inline)
     }
+    func submit() {
+        Task {
+            let err = await device.addFriendByCode(
+                code.trimmingCharacters(in: .whitespaces).uppercased())
+            await MainActor.run {
+                if let err = err { errorText = err } else { sent = true; errorText = nil }
+            }
+        }
+    }
 }
 
 struct BindConfirmPage: View {
-    let friend: FriendItem
+    @ObservedObject var device: DeviceState
+    let friend: FriendInfo
+    @State private var errorText: String? = nil
+    @State private var sent = false
     var body: some View {
         VStack(spacing: 16) {
             Spacer()
             HStack(spacing: 10) {
                 ZStack { Circle().fill(pink).frame(width: 64, height: 64)
                     Text("我").font(.title3.bold()).foregroundColor(.white) }
-                Image(systemName: "heart.fill").font(.title2).foregroundColor(pink)
+                BeatingHeart(size: 28)
                 ZStack { Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55)).frame(width: 64, height: 64)
                     Text(String(friend.name.prefix(1))).font(.title3.bold()).foregroundColor(.white) }
             }
             Text("和\(friend.name)绑定情侣").font(.title2.bold())
-            Text("绑定后情侣聊天置顶，能互看位置、电量、动态和报告，还能语音视频通话。对方确认后才算绑定成功。")
+            Text("绑定后能互看位置、电量、亮屏锁屏、动态和报告，聊天置顶。对方确认后才算绑定成功。")
                 .multilineTextAlignment(.center).foregroundColor(.secondary)
+            if let errorText = errorText {
+                Text(errorText).foregroundColor(.red).font(.subheadline)
+            }
+            Button(sent ? "已发出，等对方确认" : "发出绑定申请") {
+                Task {
+                    let err = await device.requestCouple(friend.id)
+                    await MainActor.run {
+                        if let err = err { errorText = err } else { sent = true }
+                    }
+                }
+            }
+            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
+            .background(sent ? Color.gray : pink).foregroundColor(.white)
+            .clipShape(Capsule()).disabled(sent)
             Spacer()
         }
         .padding(24)
@@ -1176,15 +1740,6 @@ struct BindConfirmPage: View {
     }
 }
 
-
-// MARK: - Live Activity attributes (shared shape with widget extension)
-struct SheActivityAttributes: ActivityAttributes {
-    struct ContentState: Codable, Hashable {
-        var place: String
-        var battery: Int
-        var status: String
-    }
-}
 
 // MARK: - Track: today and history from own recorded locations
 struct TrackPage: View {
@@ -1546,13 +2101,25 @@ struct BeatingHeart: View {
 struct SettingsPage: View {
     @ObservedObject var device: DeviceState
     @Environment(\.dismiss) var dismiss
-    @State private var visibility = "精准位置"
     @State private var showAnniversaryPicker = false
     @State private var anniversaryDraft = Date()
-    @State private var liveActivityOn = false
     var body: some View {
         NavigationStack {
             Form {
+                Section("账号") {
+                    NavigationLink {
+                        AccountPage(device: device)
+                    } label: {
+                        HStack {
+                            Text(device.account == nil ? "注册 / 登录" : "我的账号")
+                            Spacer()
+                            if let account = device.account {
+                                Text("\(account.name) · 佘号 \(account.code)")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                }
                 Section("情侣") {
                     NavigationLink("绑定对方") { BindPage(device: device) }
                     Button("纪念日 \(device.anniversaryText)") {
@@ -1587,12 +2154,15 @@ struct SettingsPage: View {
                     }
                 }
                 Section("好友与隐身") {
-                    if device.friends.isEmpty {
+                    let accepted = device.serverFriends.filter { $0.status == "accepted" }
+                    if accepted.isEmpty {
                         Text("暂无好友").foregroundColor(.secondary)
                     } else {
-                        ForEach(device.friends) { f in Text(f.name) }
+                        ForEach(accepted) { f in Text(f.name) }
                     }
-                    Picker("我的位置对好友", selection: $visibility) {
+                    Picker("我的位置对好友", selection: Binding(
+                        get: { device.visibility },
+                        set: { device.setVisibility($0) })) {
                         Text("精准位置").tag("精准位置")
                         Text("模糊位置").tag("模糊位置")
                         Text("冻结位置").tag("冻结位置")
@@ -1602,11 +2172,6 @@ struct SettingsPage: View {
                 Section("更多") {
                     NavigationLink("共享清单") { SharedListPage() }
                     NavigationLink("语音消息") { VoicePage(device: device) }
-                    Button(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动") {
-                        toggleLiveActivity()
-                    }
-                    Text("桌面小组件：长按桌面添加「佘」小组件，看自己位置和电量")
-                        .font(.caption).foregroundColor(.secondary)
                     NavigationLink("屏幕共享") { BindPage(device: device) }
                     NavigationLink("一起听歌") { BindPage(device: device) }
                 }
@@ -1640,28 +2205,6 @@ struct SettingsPage: View {
                         }
                     }
                 }.padding(20).presentationDetents([.medium, .large])
-            }
-        }
-    }
-    func toggleLiveActivity() {
-        if liveActivityOn {
-            liveActivityOn = false
-            Task {
-                for activity in Activity<SheActivityAttributes>.activities {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                }
-            }
-        } else {
-            let state = SheActivityAttributes.ContentState(
-                place: device.placeName,
-                battery: device.battery ?? -1,
-                status: device.displayStatus)
-            do {
-                _ = try Activity.request(attributes: SheActivityAttributes(),
-                                         content: ActivityContent(state: state, staleDate: nil))
-                liveActivityOn = true
-            } catch {
-                liveActivityOn = false
             }
         }
     }
