@@ -72,6 +72,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     // Backend account + real partner/friend data (nil/empty until server says so)
     @Published var account: ServerUser? = nil
     @Published var partner: PartnerInfo? = nil
+    @Published var incomingCall: IncomingCall? = nil
     @Published var partnerTimeZone: TimeZone? = nil
     private var partnerTZKey = ""
     @Published var serverFriends: [FriendInfo] = []
@@ -876,6 +877,7 @@ struct MeResponse: Codable {
     var friends: [FriendInfo]; var couplePending: [CouplePending]
     var groups: [GroupInfo]?
     var ring: RingInfo?
+    var call: IncomingCall?
 }
 struct RingInfo: Codable { var fromId: Int; var fromName: String; var at: Double }
 struct AuthResponse: Codable { var token: String; var id: Int; var name: String; var code: String }
@@ -975,6 +977,7 @@ extension DeviceState {
                 self.couplePending = r.couplePending
                 self.groups = r.groups ?? []
                 self.handleRing(r.ring)
+                if let c = r.call, c.at != self.incomingCall?.at { self.incomingCall = c }
                 self.checkPartnerAlerts()
                 self.syncWidgetData()
                 self.loadPartnerTimeZone()
@@ -1013,6 +1016,16 @@ extension DeviceState {
         struct R: Decodable { var ok: Bool }
         do { let _: R = try await api("/api/ring", method: "POST", body: ["toId": toId]); return true }
         catch { return false }
+    }
+    func sendSignal(toId: Int, text: String) async -> Bool {
+        struct R: Decodable { var ok: Bool }
+        do { let _: R = try await api("/api/signal", method: "POST",
+                                       body: ["toId": toId, "text": text]); return true }
+        catch { return false }
+    }
+    func fetchSignals(since: Double) async -> [SignalDTO] {
+        do { let r: SignalsResponse = try await api("/api/signal?since=\(Int(since))")
+             return r.signals } catch { return [] }
     }
     func uploadPresence(force: Bool) {
         guard token != nil else { return }
@@ -1256,6 +1269,9 @@ struct RootView: View {
             .tint(pink)
         }
         .onAppear { device.requestLocation(); device.refreshBattery() }
+        .sheet(item: $device.incomingCall) { call in
+            IncomingCallPage(device: device, call: call)
+        }
     }
 }
 
@@ -1358,6 +1374,7 @@ struct MapPage: View {
     @State private var showVideoCall = false
     @State private var showARFind = false
     @State private var showFindPhone = false
+    @State private var callMode: String? = nil
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -1501,6 +1518,10 @@ struct MapPage: View {
             .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
             .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
             .sheet(isPresented: $showFindPhone) { FindPhonePage(device: device) }
+            .sheet(item: Binding(get: { callMode.map { CallModeItem(mode: $0) } },
+                                 set: { if $0 == nil { callMode = nil } })) { item in
+                CallPickerPage(device: device, mode: item.mode)
+            }
         }
     }
 
@@ -1691,10 +1712,8 @@ struct MapPage: View {
                         }.buttonStyle(PressStyle())
                     }
                     HStack(spacing: 10) {
-                        bigButton("语音通话", "phone.fill") { showBindPage = true }
-                        bigButton("视频通话", "video.fill") {
-                            if device.isBound { showVideoCall = true } else { showBindPage = true }
-                        }
+                        bigButton("语音通话", "phone.fill") { callMode = "voice" }
+bigButton("视频通话", "video.fill") { callMode = "video" }
                     }
                     HStack(spacing: 10) {
                         bigButton("AR找人", "camera.viewfinder") { showARFind = true }
@@ -1702,6 +1721,7 @@ struct MapPage: View {
                             bigButton("一起看视频", "play.rectangle.fill") { showWatch = true }
                         }
                     }
+                    bigButton("屏幕共享", "rectangle.on.rectangle") { callMode = "screen" }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
                         smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindPhone = true }
@@ -4050,6 +4070,46 @@ struct MyCardPage: View {
             .background(pageBg)
             .navigationTitle("我的资料卡")
             .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+struct CallModeItem: Identifiable { var mode: String; var id: String { mode } }
+
+struct IncomingCallPage: View {
+    @ObservedObject var device: DeviceState
+    var call: IncomingCall
+    @Environment(\.dismiss) private var dismiss
+    @State private var accepted = false
+    var body: some View {
+        if accepted {
+            CallPage(device: device, peerId: call.fromId, peerName: call.fromName,
+                     video: call.video || call.screen, isCaller: false, screen: call.screen)
+        } else {
+            VStack(spacing: 18) {
+                ZStack {
+                    Circle().fill(pink).frame(width: 110, height: 110)
+                    Text(String(call.fromName.prefix(1))).font(.largeTitle.bold()).foregroundColor(.white)
+                }
+                Text(call.fromName).font(.title2.bold())
+                Text(call.screen ? "邀请你屏幕共享" : call.video ? "邀请你视频通话" : "邀请你语音通话")
+                    .foregroundColor(.secondary)
+                HStack(spacing: 16) {
+                    Button {
+                        Task { _ = await device.sendSignal(toId: call.fromId, text: "{\"type\":\"decline\"}") }
+                        device.incomingCall = nil; dismiss()
+                    } label: {
+                        Label("拒绝", systemImage: "phone.down.fill").font(.headline)
+                            .frame(maxWidth: .infinity).padding(.vertical, 15)
+                            .background(Color.red).foregroundColor(.white).clipShape(Capsule())
+                    }
+                    Button { accepted = true } label: {
+                        Label("接听", systemImage: "phone.fill").font(.headline)
+                            .frame(maxWidth: .infinity).padding(.vertical, 15)
+                            .background(Color.green).foregroundColor(.white).clipShape(Capsule())
+                    }
+                }.padding(.horizontal, 24)
+            }.padding(24)
         }
     }
 }
