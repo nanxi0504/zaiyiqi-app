@@ -20,7 +20,9 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         NSLocationWhenInUseUsageDescription: 用于在地图上显示你的位置，和好友、情侣共享
-        NSLocationAlwaysAndWhenInUseUsageDescription: 用于到家离家提醒和位置共享
+        NSLocationAlwaysAndWhenInUseUsageDescription: 始终允许后，后台也能记录你的位置、锁屏和解锁，和情侣好友共享
+        UIBackgroundModes:
+          - location
         NSMotionUsageDescription: 用于显示今天的步数
         NSHealthShareUsageDescription: 用于显示你的真实睡眠时长
         NSSupportsLiveActivities: true

@@ -26,6 +26,12 @@ struct OwnEvent: Identifiable, Codable {
     var detail: String
 }
 
+struct FriendItem: Identifiable, Codable {
+    var id = UUID()
+    var name: String
+    var code: String
+}
+
 struct TrackPoint: Codable {
     var lat: Double
     var lon: Double
@@ -57,6 +63,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var anniversary: Date? = nil
     let openedAt = Date()
     @Published var isBound = false   // true only after real partner binding via backend
+    @Published var friends: [FriendItem] = []
 
     private let manager = CLLocationManager()
     private let pedometer = CMPedometer()
@@ -76,6 +83,9 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         manager.distanceFilter = kCLDistanceFilterNone
         manager.activityType = .otherNavigation
+        manager.allowsBackgroundLocationUpdates = true
+        manager.pausesLocationUpdatesAutomatically = false
+        manager.showsBackgroundLocationIndicator = false
         preciseLocation = manager.accuracyAuthorization == .fullAccuracy
         authStatus = manager.authorizationStatus
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -125,6 +135,10 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
            let decoded = try? JSONDecoder().decode([TrackPoint].self, from: data) {
             trackPoints = decoded.filter { $0.date > Date().addingTimeInterval(-30 * 86400) }
         }
+        if let data = d.data(forKey: "friends"),
+           let decoded = try? JSONDecoder().decode([FriendItem].self, from: data) {
+            friends = decoded
+        }
         if d.object(forKey: "unlockRecordStart") == nil {
             d.set(Date(), forKey: "unlockRecordStart")
         }
@@ -138,6 +152,14 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         DispatchQueue.main.async {
             self.events.insert(OwnEvent(date: Date(), icon: icon, title: title, detail: detail), at: 0)
             self.saveEvents()
+        }
+    }
+    func addFriend(name: String, code: String) {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty else { return }
+        friends.append(FriendItem(name: n, code: code.trimmingCharacters(in: .whitespaces)))
+        if let data = try? JSONEncoder().encode(friends) {
+            UserDefaults.standard.set(data, forKey: "friends")
         }
     }
     func setHomeHere() {
@@ -195,23 +217,19 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     // protected-data notifications + the springboard lockstate notify.
     private var lastLockState: Bool? = nil   // true = locked
     private var lastLockEventAt: Date? = nil
-    private var lockNotifyToken: Int32 = 0
-    private var lockStateSynced = false
     private func startLockStateWatch() {
-        var token: Int32 = 0
-        let status = notify_register_dispatch("com.apple.springboard.lockstate",
-                                              &token, DispatchQueue.main) { [weak self] t in
-            var state: UInt64 = 0
-            notify_get_state(t, &state)
-            guard let self = self else { return }
-            if !self.lockStateSynced {   // first callback is just current state
-                self.lockStateSynced = true
-                self.lastLockState = state != 0
-                return
-            }
-            self.lockStateChanged(locked: state != 0)
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = UnsafeRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        for name in ["com.apple.springboard.lockstate",
+                     "com.apple.springboard.hasBlankedScreen"] {
+            CFNotificationCenterAddObserver(center, observer, { _, observer, _, _, _ in
+                guard let observer = observer else { return }
+                let me = Unmanaged<DeviceState>.fromOpaque(observer).takeUnretainedValue()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    me.lockStateChanged(locked: !UIApplication.shared.isProtectedDataAvailable)
+                }
+            }, name as CFString, nil, .deliverImmediately)
         }
-        if status == 0 { lockNotifyToken = token }
     }
     private func lockStateChanged(locked: Bool) {
         if lastLockState == locked { return }
@@ -365,7 +383,8 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     // MARK: sensors
     func requestLocation() {
-        manager.requestWhenInUseAuthorization()
+        // Always: keep recording location and lock/unlock while backgrounded.
+        manager.requestAlwaysAuthorization()
         manager.startUpdatingLocation()
     }
     @objc private func batteryChanged() {
@@ -493,7 +512,7 @@ struct RootView: View {
             MapPage(device: device).tabItem { Label("地图", systemImage: "mappin.and.ellipse") }
             FeedPage(device: device).tabItem { Label("动态", systemImage: "clock") }
             ReportPage(device: device).tabItem { Label("报告", systemImage: "chart.bar") }
-            ChatListPage().tabItem { Label("聊天", systemImage: "bubble.left.and.bubble.right") }
+            ChatListPage(device: device).tabItem { Label("聊天", systemImage: "bubble.left.and.bubble.right") }
             SharedListPage().tabItem { Label("清单", systemImage: "checklist") }
         }
         .tint(pink)
@@ -587,13 +606,12 @@ struct MapPage: View {
     @State private var expanded = false
     @State private var dragOffset: CGFloat = 0
     @State private var visibility = "精准位置"
-    @State private var showBindAlert = false
+    @State private var showBindPage = false
     @State private var showAnniversaryPicker = false
     @State private var anniversaryDraft = Date()
     @State private var centeredOnce = false
     @State private var showTrack = false
     @State private var liveActivityOn = false
-    @State private var showFindAlert = false
     @State private var showSettings = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
@@ -642,8 +660,7 @@ struct MapPage: View {
                 }
                 VStack(spacing: 0) {
                     header
-                    if device.authStatus == .denied || device.authStatus == .restricted
-                        || device.authStatus == .notDetermined || !device.preciseLocation {
+                    if device.authStatus != .authorizedAlways || !device.preciseLocation {
                         permissionBanner
                     }
                     Spacer()
@@ -670,9 +687,9 @@ struct MapPage: View {
                 }
             }
             .navigationBarHidden(true)
-            .alert("还没绑定对方", isPresented: $showBindAlert) {
-                Button("好", role: .cancel) {}
-            } message: { Text("对方也要装佘，绑定之后才能看对方位置、聊天和通话。现在地图上只有你自己的真实定位。") }
+            .sheet(isPresented: $showBindPage) {
+                NavigationStack { BindPage(device: device) }
+            }
             .sheet(isPresented: $showAnniversaryPicker) {
                 VStack(spacing: 16) {
                     Text("纪念日").font(.headline)
@@ -693,9 +710,6 @@ struct MapPage: View {
             }
             .sheet(isPresented: $showTrack) { TrackPage(device: device) }
             .sheet(isPresented: $showSettings) { SettingsPage(device: device) }
-            .alert("还没绑定对方", isPresented: $showFindAlert) {
-                Button("好", role: .cancel) {}
-            } message: { Text("绑定对方之后，点这里对方手机会响铃震动。现在还没绑定，对方手机不会响。") }
         }
     }
 
@@ -735,7 +749,9 @@ struct MapPage: View {
                      ? "定位还没开启，点这里开启才能看到自己"
                      : (!device.preciseLocation
                         ? "精确位置没开，位置会不准，点这里去设置开启"
-                        : "定位权限没开，点这里去设置开启"))
+                        : (device.authStatus == .authorizedWhenInUse
+                           ? "定位选始终允许，后台才能记位置和锁屏解锁，点这里去设置"
+                           : "定位权限没开，点这里去设置开启")))
                     .font(.subheadline.bold())
                 Spacer()
                 Image(systemName: "chevron.right")
@@ -863,12 +879,12 @@ struct MapPage: View {
                         infoCard("睡眠", device.sleepText ?? "暂无")
                     }
                     HStack(spacing: 10) {
-                        bigButton("语音通话", "phone.fill") { showBindAlert = true }
-                        bigButton("视频通话", "video.fill") { showBindAlert = true }
+                        bigButton("语音通话", "phone.fill") { showBindPage = true }
+                        bigButton("视频通话", "video.fill") { showBindPage = true }
                     }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
-                        smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindAlert = true }
+                        smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showBindPage = true }
                         ShareLink(item: device.emergencyText) {
                             Label("紧急求助", systemImage: "sos.circle.fill")
                                 .font(.subheadline.bold())
@@ -1020,11 +1036,12 @@ struct ReportPage: View {
 
 // MARK: - Chat: couple pinned (not bound yet), friends empty
 struct ChatListPage: View {
+    @ObservedObject var device: DeviceState
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    NavigationLink { BindPage() } label: {
+                    NavigationLink { BindPage(device: device) } label: {
                         HStack(spacing: 12) {
                             ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 52, height: 52)
                                 Image(systemName: "heart.fill").foregroundColor(.white) }
@@ -1041,7 +1058,7 @@ struct ChatListPage: View {
                     }
                 } header: { Text("置顶") }
                 Section {
-                    NavigationLink { VoicePage() } label: {
+                    NavigationLink { VoicePage(device: device) } label: {
                         HStack(spacing: 12) {
                             ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 52, height: 52)
                                 Image(systemName: "mic.fill").foregroundColor(.white) }
@@ -1053,7 +1070,19 @@ struct ChatListPage: View {
                     }
                 } header: { Text("语音") }
                 Section {
-                    Text("暂无好友").foregroundColor(.secondary)
+                    if device.friends.isEmpty {
+                        NavigationLink { AddFriendPage(device: device) } label: {
+                            Label("加好友", systemImage: "person.badge.plus")
+                        }
+                    } else {
+                        ForEach(device.friends) { f in
+                            HStack(spacing: 12) {
+                                ZStack { Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55)).frame(width: 44, height: 44)
+                                    Text(String(f.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
+                                Text(f.name).font(.headline)
+                            }.padding(.vertical, 2)
+                        }
+                    }
                 } header: { Text("好友") }
             }
             .navigationTitle("聊天")
@@ -1062,18 +1091,87 @@ struct ChatListPage: View {
 }
 
 struct BindPage: View {
+    @ObservedObject var device: DeviceState
     var body: some View {
-        VStack(spacing: 14) {
+        List {
+            Section {
+                if device.friends.isEmpty {
+                    EmptyState(icon: "person.2.slash", text: "暂无好友，先加好友，再从好友里选一个人绑定情侣")
+                } else {
+                    ForEach(device.friends) { f in
+                        NavigationLink { BindConfirmPage(friend: f) } label: {
+                            HStack(spacing: 12) {
+                                ZStack { Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55)).frame(width: 48, height: 48)
+                                    Text(String(f.name.prefix(1))).font(.headline.bold()).foregroundColor(.white) }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(f.name).font(.headline)
+                                    Text("选她绑定情侣").font(.caption).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "heart.fill").foregroundColor(pink)
+                            }.padding(.vertical, 4)
+                        }
+                    }
+                }
+            } header: { Text("已添加好友") }
+            Section {
+                NavigationLink { AddFriendPage(device: device) } label: {
+                    Label("加好友", systemImage: "person.badge.plus").font(.headline)
+                }
+            }
+        }
+        .background(pageBg)
+        .navigationTitle("绑定对方")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct AddFriendPage: View {
+    @ObservedObject var device: DeviceState
+    @Environment(\.dismiss) var dismiss
+    @State private var name = ""
+    @State private var code = ""
+    var body: some View {
+        Form {
+            Section("好友") {
+                TextField("好友名字", text: $name)
+                TextField("对方的佘号/邀请码", text: $code)
+            }
+            Section {
+                Button("添加好友") {
+                    device.addFriend(name: name, code: code)
+                    dismiss()
+                }.font(.headline)
+                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+            } footer: {
+                Text("对方也要装佘。加好后回到绑定页，从好友里选她绑定情侣。")
+            }
+        }
+        .navigationTitle("加好友")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct BindConfirmPage: View {
+    let friend: FriendItem
+    var body: some View {
+        VStack(spacing: 16) {
             Spacer()
-            Image(systemName: "heart.fill").font(.system(size: 56)).foregroundColor(pink)
-            Text("还没绑定对方").font(.title2.bold())
-            Text("对方也要装佘。绑定之后，情侣聊天会置顶在这里，还能看对方位置、电量，语音和视频通话。")
+            HStack(spacing: 10) {
+                ZStack { Circle().fill(pink).frame(width: 64, height: 64)
+                    Text("我").font(.title3.bold()).foregroundColor(.white) }
+                Image(systemName: "heart.fill").font(.title2).foregroundColor(pink)
+                ZStack { Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55)).frame(width: 64, height: 64)
+                    Text(String(friend.name.prefix(1))).font(.title3.bold()).foregroundColor(.white) }
+            }
+            Text("和\(friend.name)绑定情侣").font(.title2.bold())
+            Text("绑定后情侣聊天置顶，能互看位置、电量、动态和报告，还能语音视频通话。对方确认后才算绑定成功。")
                 .multilineTextAlignment(.center).foregroundColor(.secondary)
             Spacer()
         }
         .padding(24)
         .background(pageBg)
-        .navigationTitle("绑定对方")
+        .navigationTitle("绑定情侣")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -1237,8 +1335,9 @@ final class VoiceStore: NSObject, ObservableObject, AVAudioRecorderDelegate, AVA
 }
 
 struct VoicePage: View {
+    @ObservedObject var device: DeviceState
     @StateObject var store = VoiceStore()
-    @State private var showSendAlert = false
+    @State private var showBindPage = false
     var body: some View {
         VStack(spacing: 16) {
             Text("还没绑定对方，语音先录好保存在这台手机，绑定后才能发给对方")
@@ -1262,7 +1361,7 @@ struct VoicePage: View {
                                 Text(timeText(memo.date)).font(.caption).foregroundColor(.secondary)
                             }
                             Spacer()
-                            Button("发给对方") { showSendAlert = true }
+                            Button("发给对方") { showBindPage = true }
                                 .font(.subheadline.bold()).foregroundColor(pink)
                         }.padding(.vertical, 4)
                     }
@@ -1288,9 +1387,9 @@ struct VoicePage: View {
         .background(pageBg)
         .navigationTitle("语音消息")
         .navigationBarTitleDisplayMode(.inline)
-        .alert("还没绑定对方", isPresented: $showSendAlert) {
-            Button("好", role: .cancel) {}
-        } message: { Text("语音已经保存在这台手机。绑定对方之后才能发过去，现在没有发送。") }
+        .sheet(isPresented: $showBindPage) {
+            NavigationStack { BindPage(device: device) }
+        }
     }
 }
 
@@ -1448,7 +1547,6 @@ struct SettingsPage: View {
     @ObservedObject var device: DeviceState
     @Environment(\.dismiss) var dismiss
     @State private var visibility = "精准位置"
-    @State private var showBindAlert = false
     @State private var showAnniversaryPicker = false
     @State private var anniversaryDraft = Date()
     @State private var liveActivityOn = false
@@ -1456,7 +1554,7 @@ struct SettingsPage: View {
         NavigationStack {
             Form {
                 Section("情侣") {
-                    Button("绑定对方") { showBindAlert = true }
+                    NavigationLink("绑定对方") { BindPage(device: device) }
                     Button("纪念日 \(device.anniversaryText)") {
                         anniversaryDraft = device.anniversary ?? Date()
                         showAnniversaryPicker = true
@@ -1489,24 +1587,28 @@ struct SettingsPage: View {
                     }
                 }
                 Section("好友与隐身") {
-                    Text("暂无好友").foregroundColor(.secondary)
+                    if device.friends.isEmpty {
+                        Text("暂无好友").foregroundColor(.secondary)
+                    } else {
+                        ForEach(device.friends) { f in Text(f.name) }
+                    }
                     Picker("我的位置对好友", selection: $visibility) {
                         Text("精准位置").tag("精准位置")
                         Text("模糊位置").tag("模糊位置")
                         Text("冻结位置").tag("冻结位置")
                     }.pickerStyle(.segmented)
-                    Button("加好友") { showBindAlert = true }
+                    NavigationLink("加好友") { AddFriendPage(device: device) }
                 }
                 Section("更多") {
                     NavigationLink("共享清单") { SharedListPage() }
-                    NavigationLink("语音消息") { VoicePage() }
+                    NavigationLink("语音消息") { VoicePage(device: device) }
                     Button(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动") {
                         toggleLiveActivity()
                     }
                     Text("桌面小组件：长按桌面添加「佘」小组件，看自己位置和电量")
                         .font(.caption).foregroundColor(.secondary)
-                    Button("屏幕共享") { showBindAlert = true }
-                    Button("一起听歌") { showBindAlert = true }
+                    NavigationLink("屏幕共享") { BindPage(device: device) }
+                    NavigationLink("一起听歌") { BindPage(device: device) }
                 }
                 Section("我去过哪") {
                     Text(device.visitedPlaces.isEmpty ? "暂无记录"
@@ -1521,9 +1623,6 @@ struct SettingsPage: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .alert("还没绑定对方", isPresented: $showBindAlert) {
-                Button("好", role: .cancel) {}
-            } message: { Text("对方也要装佘，绑定之后才能用这个功能。") }
             .sheet(isPresented: $showAnniversaryPicker) {
                 VStack(spacing: 16) {
                     Text("纪念日").font(.headline)
