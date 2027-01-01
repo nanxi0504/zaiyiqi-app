@@ -26,6 +26,7 @@ targets:
         NSMotionUsageDescription: 用于显示今天的步数
         NSHealthShareUsageDescription: 用于显示你的真实睡眠时长
         NSCameraUsageDescription: 用于视频通话
+        NSSpeechRecognitionUsageDescription: 用于语音转文字
         NSMicrophoneUsageDescription: 用于语音消息、语音和视频通话
         NSSupportsLiveActivities: true
     entitlements:

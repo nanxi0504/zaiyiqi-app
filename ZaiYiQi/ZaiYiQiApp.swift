@@ -8,6 +8,9 @@ import UIKit
 import AVFoundation
 import ActivityKit
 import UserNotifications
+import PhotosUI
+import Speech
+import AVKit
 
 let pink = Color(red: 1.0, green: 0.36, blue: 0.54)
 let mint = Color(red: 0.85, green: 0.96, blue: 0.88)
@@ -73,6 +76,8 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var groups: [GroupInfo] = []
     @Published var arrivalAlertOn = true
     @Published var lowBatteryAlertOn = true
+    @Published var burnOn = false
+    @Published var burnSeconds = 10
     @Published var companyCoordinate: CLLocationCoordinate2D? = nil
     @Published var schoolCoordinate: CLLocationCoordinate2D? = nil
     private var prevPartnerAtPlace: [String: Bool] = [:]
@@ -162,6 +167,8 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         visibility = d.string(forKey: "visibility") ?? "精准位置"
         arrivalAlertOn = d.object(forKey: "arrivalAlertOn") as? Bool ?? true
         lowBatteryAlertOn = d.object(forKey: "lowBatteryAlertOn") as? Bool ?? true
+        burnOn = d.bool(forKey: "burnOn")
+        burnSeconds = d.object(forKey: "burnSeconds") as? Int ?? 10
         if d.object(forKey: "companyLat") != nil {
             companyCoordinate = CLLocationCoordinate2D(latitude: d.double(forKey: "companyLat"),
                                                        longitude: d.double(forKey: "companyLon"))
@@ -641,15 +648,20 @@ struct MeResponse: Codable {
     var groups: [GroupInfo]?
 }
 struct AuthResponse: Codable { var token: String; var id: Int; var name: String; var code: String }
-struct ChatMessage: Codable, Identifiable { var id: Int; var fromId: Int; var toId: Int; var text: String; var at: Double; var kind: String?; var seconds: Int?; var audio: String? }
+struct ChatMessage: Codable, Identifiable { var id: Int; var fromId: Int; var toId: Int; var text: String; var at: Double; var kind: String?; var seconds: Int?; var audio: String?; var readAt: Double?; var recalled: Bool?; var transcript: String?; var burnSeconds: Int? }
 struct MessagesResponse: Codable { var messages: [ChatMessage] }
 struct PartnerEventDTO: Codable { var icon: String; var title: String; var detail: String; var at: Double }
 struct PartnerEventsResponse: Codable { var events: [PartnerEventDTO] }
 struct OkResponse: Codable { var ok: Bool?; var status: String?; var id: Int? }
 struct GroupMember: Codable, Identifiable { var id: Int; var name: String }
 struct GroupInfo: Codable, Identifiable { var id: Int; var name: String; var members: [GroupMember] }
-struct GroupMessage: Codable, Identifiable { var id: Int; var fromId: Int; var fromName: String; var text: String; var at: Double; var kind: String?; var seconds: Int?; var audio: String? }
+struct GroupMessage: Codable, Identifiable { var id: Int; var fromId: Int; var fromName: String; var text: String; var at: Double; var kind: String?; var seconds: Int?; var audio: String?; var readAt: Double?; var recalled: Bool?; var transcript: String?; var burnSeconds: Int? }
 struct GroupMessagesResponse: Codable { var messages: [GroupMessage] }
+struct DistancePoint: Codable, Identifiable { var at: Double; var meters: Int; var id: Double { at } }
+struct DistanceHistoryResponse: Codable { var points: [DistancePoint] }
+struct CommonFriendsResponse: Codable { var common: [ServerUser] }
+struct WatchState: Codable { var url: String?; var playing: Bool; var position: Double; var updatedBy: Int?; var updatedAt: Double? }
+struct WatchResponse: Codable { var watch: WatchState? }
 struct ApiErrorDTO: Codable { var error: String? }
 
 extension DeviceState {
@@ -798,14 +810,74 @@ extension DeviceState {
         let _: OkResponse? = try? await api("/api/couple/unbind", method: "POST", body: [:])
         await refreshMe()
     }
+    var burnBody: [String: Any] { burnOn ? ["burnSeconds": burnSeconds] : [:] }
     func fetchMessages(withId: Int) async -> [ChatMessage] {
+        let _: OkResponse? = try? await api("/api/messages/read", method: "POST",
+                                            body: ["withId": withId])
         let r: MessagesResponse? = try? await api("/api/messages?withId=\(withId)")
         return r?.messages ?? []
     }
     func sendMessage(toId: Int, text: String) async -> Bool {
-        let r: OkResponse? = try? await api("/api/messages", method: "POST",
-                                            body: ["toId": toId, "text": text])
+        var body: [String: Any] = ["toId": toId, "text": text]
+        body.merge(burnBody) { _, new in new }
+        let r: OkResponse? = try? await api("/api/messages", method: "POST", body: body)
         return r != nil
+    }
+    func sendImage(toId: Int, base64: String) async -> Bool {
+        var body: [String: Any] = ["toId": toId, "kind": "image", "audio": base64]
+        body.merge(burnBody) { _, new in new }
+        let r: OkResponse? = try? await api("/api/messages", method: "POST", body: body)
+        return r != nil
+    }
+    func sendGroupImage(groupId: Int, base64: String) async -> Bool {
+        var body: [String: Any] = ["groupId": groupId, "kind": "image", "audio": base64]
+        body.merge(burnBody) { _, new in new }
+        let r: OkResponse? = try? await api("/api/groups/messages", method: "POST", body: body)
+        return r != nil
+    }
+    func recallMessage(id: Int) async -> Bool {
+        let r: OkResponse? = try? await api("/api/messages/recall", method: "POST", body: ["id": id])
+        return r != nil
+    }
+    func recallGroupMessage(id: Int) async -> Bool {
+        let r: OkResponse? = try? await api("/api/groups/messages/recall", method: "POST", body: ["id": id])
+        return r != nil
+    }
+    func fetchDistanceHistory() async -> [DistancePoint] {
+        let r: DistanceHistoryResponse? = try? await api("/api/partner/distance-history")
+        return r?.points ?? []
+    }
+    func fetchCommonFriends(withId: Int) async -> [ServerUser] {
+        let r: CommonFriendsResponse? = try? await api("/api/friends/common?withId=\(withId)")
+        return r?.common ?? []
+    }
+    func fetchWatch() async -> WatchState? {
+        let r: WatchResponse? = try? await api("/api/watch")
+        return r?.watch
+    }
+    func updateWatch(url: String, playing: Bool, position: Double) async {
+        let _: OkResponse? = try? await api("/api/watch", method: "POST",
+            body: ["url": url, "playing": playing, "position": position])
+    }
+    func translate(_ text: String) async -> String? {
+        let isChinese = text.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
+        let pair = isChinese ? "zh|en" : "en|zh"
+        var comps = URLComponents(string: "https://api.mymemory.translated.net/get")!
+        comps.queryItems = [URLQueryItem(name: "q", value: text),
+                            URLQueryItem(name: "langpair", value: pair)]
+        guard let url = comps.url,
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let response = json["responseData"] as? [String: Any],
+              let translated = response["translatedText"] as? String else { return nil }
+        return translated
+    }
+    var commonPlaces: [String] {
+        let mine = Set(visitedPlaces)
+        let theirs = Set(partnerEvents.compactMap { e -> String? in
+            e.title.hasPrefix("到达了") ? String(e.title.dropFirst(3)) : nil
+        })
+        return Array(mine.intersection(theirs)).sorted()
     }
 
     func createGroup(name: String, memberIds: [Int]) async -> String? {
@@ -819,19 +891,24 @@ extension DeviceState {
         let r: GroupMessagesResponse? = try? await api("/api/groups/messages?groupId=\(groupId)")
         return r?.messages ?? []
     }
-    func sendVoice(toId: Int, audioBase64: String, seconds: Int) async -> Bool {
-        let r: OkResponse? = try? await api("/api/messages", method: "POST",
-            body: ["toId": toId, "kind": "voice", "audio": audioBase64, "seconds": seconds])
+    func sendVoice(toId: Int, audioBase64: String, seconds: Int, transcript: String = "") async -> Bool {
+        var body: [String: Any] = ["toId": toId, "kind": "voice", "audio": audioBase64,
+                                   "seconds": seconds, "transcript": transcript]
+        body.merge(burnBody) { _, new in new }
+        let r: OkResponse? = try? await api("/api/messages", method: "POST", body: body)
         return r != nil
     }
-    func sendGroupVoice(groupId: Int, audioBase64: String, seconds: Int) async -> Bool {
-        let r: OkResponse? = try? await api("/api/groups/messages", method: "POST",
-            body: ["groupId": groupId, "kind": "voice", "audio": audioBase64, "seconds": seconds])
+    func sendGroupVoice(groupId: Int, audioBase64: String, seconds: Int, transcript: String = "") async -> Bool {
+        var body: [String: Any] = ["groupId": groupId, "kind": "voice", "audio": audioBase64,
+                                   "seconds": seconds, "transcript": transcript]
+        body.merge(burnBody) { _, new in new }
+        let r: OkResponse? = try? await api("/api/groups/messages", method: "POST", body: body)
         return r != nil
     }
     func sendGroupMessage(groupId: Int, text: String) async -> Bool {
-        let r: OkResponse? = try? await api("/api/groups/messages", method: "POST",
-                                            body: ["groupId": groupId, "text": text])
+        var body: [String: Any] = ["groupId": groupId, "text": text]
+        body.merge(burnBody) { _, new in new }
+        let r: OkResponse? = try? await api("/api/groups/messages", method: "POST", body: body)
         return r != nil
     }
     // Arrival (home/company/school) + low battery alerts for partner.
@@ -1005,6 +1082,10 @@ struct MapPage: View {
     @State private var centeredOnce = false
     @State private var showTrack = false
     @State private var showSettings = false
+    @State private var satellite = false
+    @State private var showPartnerCard = false
+    @State private var showWatch = false
+    @State private var showVideoCall = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -1047,7 +1128,7 @@ struct MapPage: View {
                                 label: partner.name + (pp.battery.map { " \($0)%" } ?? "")
                                     + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
                                 color: Color(red: 0.45, green: 0.85, blue: 0.55))
-                                .onTapGesture { zoom(to: coord) }
+                                .onTapGesture { zoom(to: coord); showPartnerCard = true }
                         }
                     }
                     ForEach(device.serverFriends.filter { $0.status == "accepted" && $0.id != device.partner?.id }) { f in
@@ -1063,7 +1144,7 @@ struct MapPage: View {
                         }
                     }
                 }
-                .mapStyle(.standard)
+                .mapStyle(satellite ? .hybrid : .standard)
                 .ignoresSafeArea(edges: .top)
                 .onChange(of: device.location?.coordinate.latitude) { _, _ in
                     if !centeredOnce, let loc = device.location {
@@ -1083,6 +1164,12 @@ struct MapPage: View {
                     HStack {
                         Spacer()
                         VStack(spacing: 12) {
+                        Button { satellite.toggle() } label: {
+                            Image(systemName: satellite ? "map.fill" : "globe.asia.australia.fill")
+                                .font(.title3).foregroundColor(pink)
+                                .frame(width: 52, height: 52).background(.white).clipShape(Circle())
+                                .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+                        }.buttonStyle(PressStyle())
                         Button { showSettings = true } label: {
                             Image(systemName: "gearshape.fill").font(.title3).foregroundColor(pink)
                                 .frame(width: 52, height: 52).background(.white).clipShape(Circle())
@@ -1126,6 +1213,9 @@ struct MapPage: View {
             }
             .sheet(isPresented: $showTrack) { TrackPage(device: device) }
             .sheet(isPresented: $showSettings) { SettingsPage(device: device) }
+            .sheet(isPresented: $showPartnerCard) { PartnerCardPage(device: device) }
+            .sheet(isPresented: $showWatch) { WatchTogetherPage(device: device) }
+            .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
         }
     }
 
@@ -1302,7 +1392,12 @@ struct MapPage: View {
                     }
                     HStack(spacing: 10) {
                         bigButton("语音通话", "phone.fill") { showBindPage = true }
-                        bigButton("视频通话", "video.fill") { showBindPage = true }
+                        bigButton("视频通话", "video.fill") {
+                            if device.isBound { showVideoCall = true } else { showBindPage = true }
+                        }
+                    }
+                    if device.isBound {
+                        bigButton("一起看视频", "play.rectangle.fill") { showWatch = true }
                     }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
@@ -1445,6 +1540,11 @@ struct ReportPage: View {
                                 infoCard("对方打开佘次数",
                                          "\(device.openAppCount(events: device.partnerEvents, on: Date())) 次")
                             }
+                            DistanceHistoryView(device: device)
+                            Text("共同去过的地方").font(.headline)
+                            Text(device.commonPlaces.isEmpty ? "暂无"
+                                 : device.commonPlaces.joined(separator: "、"))
+                                .foregroundColor(.secondary)
                         } else {
                             NotBoundView(what: "报告")
                         }
@@ -1537,14 +1637,34 @@ final class ChatVoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate
             }
         }
     }
-    func stop() -> (base64: String, seconds: Int)? {
+    func stop(completion: @escaping (String, Int, String) -> Void) {
         recorder?.stop(); recorder = nil
         timer?.invalidate(); timer = nil
         let wasRecording = recording
         recording = false
         guard wasRecording, seconds >= 1, let url = fileURL,
-              let data = try? Data(contentsOf: url) else { return nil }
-        return (data.base64EncodedString(), seconds)
+              let data = try? Data(contentsOf: url) else { return }
+        let base64 = data.base64EncodedString()
+        let secs = seconds
+        // Voice to text on device (Chinese first), empty when it cannot hear.
+        SFSpeechRecognizer.requestAuthorization { status in
+            guard status == .authorized,
+                  let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")),
+                  recognizer.isAvailable else {
+                DispatchQueue.main.async { completion(base64, secs, "") }
+                return
+            }
+            let request = SFSpeechURLRecognitionRequest(url: url)
+            recognizer.recognitionTask(with: request) { result, error in
+                if let result = result, result.isFinal {
+                    DispatchQueue.main.async {
+                        completion(base64, secs, result.bestTranscription.formattedString)
+                    }
+                } else if error != nil {
+                    DispatchQueue.main.async { completion(base64, secs, "") }
+                }
+            }
+        }
     }
     func cancel() {
         recorder?.stop(); recorder = nil
@@ -1586,7 +1706,7 @@ struct VoiceBubble: View {
 
 struct HoldToTalkBar: View {
     @ObservedObject var recorder: ChatVoiceRecorder
-    let onSend: (String, Int) -> Void
+    let onSend: (String, Int, String) -> Void
     var body: some View {
         Text(recorder.recording ? "松开发送 \(recorder.seconds) 秒" : "按住说话")
             .font(.headline)
@@ -1600,12 +1720,103 @@ struct HoldToTalkBar: View {
                         if !recorder.recording { recorder.start() }
                     }
                     .onEnded { _ in
-                        if let result = recorder.stop() {
-                            onSend(result.base64, result.seconds)
+                        recorder.stop { base64, secs, transcript in
+                            onSend(base64, secs, transcript)
                         }
                     }
             )
     }
+}
+
+
+// MARK: - One chat message: text / sticker / voice+transcript / image,
+// read receipt, burn label, translate, recall via long press.
+struct MessageContentView: View {
+    @ObservedObject var device: DeviceState
+    @ObservedObject var recorder: ChatVoiceRecorder
+    let id: Int
+    let mine: Bool
+    let text: String
+    let kind: String?
+    let seconds: Int?
+    let audio: String?
+    let transcript: String?
+    let readAt: Double?
+    let recalled: Bool?
+    let burnSeconds: Int?
+    let at: Double
+    let onRecall: () -> Void
+    @State private var translated: String? = nil
+
+    var body: some View {
+        VStack(alignment: mine ? .trailing : .leading, spacing: 2) {
+            if recalled == true {
+                Text("已撤回").font(.subheadline).foregroundColor(.secondary)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Color.gray.opacity(0.12)).clipShape(Capsule())
+            } else if kind == "voice" {
+                VoiceBubble(seconds: seconds ?? 1, mine: mine,
+                            playing: recorder.playingId == id)
+                    .onTapGesture { recorder.play(id: id, base64: audio) }
+                if let transcript = transcript, !transcript.isEmpty {
+                    Text(transcript).font(.caption).foregroundColor(.secondary)
+                        .frame(maxWidth: 240, alignment: mine ? .trailing : .leading)
+                }
+            } else if kind == "image", let audio = audio,
+                      let data = Data(base64Encoded: audio),
+                      let image = UIImage(data: data) {
+                Image(uiImage: image).resizable().scaledToFit()
+                    .frame(maxWidth: 220, maxHeight: 280)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+            } else {
+                Text(text.hasPrefix("[贴图]") ? String(text.dropFirst(4)) : text)
+                    .font(text.hasPrefix("[贴图]") ? .system(size: 56) : .body)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(mine ? pink : Color.gray.opacity(0.15))
+                    .foregroundColor(mine ? .white : .primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                if !text.hasPrefix("[贴图]") {
+                    if let translated = translated {
+                        Text(translated).font(.caption).foregroundColor(.secondary)
+                            .frame(maxWidth: 240, alignment: mine ? .trailing : .leading)
+                    } else {
+                        Button("翻译") {
+                            Task { translated = await device.translate(text) }
+                        }.font(.caption).foregroundColor(pink)
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                Text(timeText(Date(timeIntervalSince1970: at / 1000)))
+                    .font(.caption2).foregroundColor(.secondary)
+                if let burn = burnSeconds {
+                    Label(burn == 0 ? "阅后即焚" : "\(burn)秒焚", systemImage: "flame.fill")
+                        .font(.caption2).foregroundColor(.orange)
+                }
+                if mine && recalled != true {
+                    Text(readAt != nil ? "已读" : "未读")
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+            }
+        }
+        .contextMenu {
+            if mine && recalled != true {
+                Button(role: .destructive) { onRecall() } label: {
+                    Label("撤回", systemImage: "arrow.uturn.backward")
+                }
+            }
+        }
+    }
+}
+
+func compressedImageBase64(_ data: Data) -> String? {
+    guard let image = UIImage(data: data) else { return nil }
+    let maxSide: CGFloat = 900
+    let scale = min(1, maxSide / max(image.size.width, image.size.height))
+    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+    let renderer = UIGraphicsImageRenderer(size: size)
+    let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+    return resized.jpegData(compressionQuality: 0.55)?.base64EncodedString()
 }
 
 // MARK: - Chat: couple pinned, real messages via backend
@@ -1727,6 +1938,7 @@ struct ChatPage: View {
     @State private var showStickers = false
     @State private var voiceMode = false
     @StateObject private var voiceRecorder = ChatVoiceRecorder()
+    @State private var pickerItem: PhotosPickerItem? = nil
     let stickers = ["❤️", "🥰", "😘", "🤗", "😂", "🥺", "😴", "👍", "🎉", "🌙", "☀️", "🍚"]
     var body: some View {
         VStack(spacing: 0) {
@@ -1739,29 +1951,17 @@ struct ChatPage: View {
                         ForEach(messages) { m in
                             HStack {
                                 if m.fromId == device.account?.id { Spacer() }
-                                VStack(alignment: m.fromId == device.account?.id ? .trailing : .leading, spacing: 2) {
-                                    if m.kind == "voice" {
-                                        VoiceBubble(seconds: m.seconds ?? 1,
-                                                    mine: m.fromId == device.account?.id,
-                                                    playing: voiceRecorder.playingId == m.id)
-                                            .onTapGesture { voiceRecorder.play(id: m.id, base64: m.audio) }
-                                    } else {
-                                    if m.kind == "voice" {
-                                    VoiceBubble(seconds: m.seconds ?? 1,
-                                                mine: m.fromId == device.account?.id,
-                                                playing: voiceRecorder.playingId == m.id)
-                                        .onTapGesture { voiceRecorder.play(id: m.id, base64: m.audio) }
-                                } else {
-                                Text(m.text.hasPrefix("[贴图]") ? String(m.text.dropFirst(4)) : m.text)
-                                        .font(m.text.hasPrefix("[贴图]") ? .system(size: 56) : .body)
-                                        .padding(.horizontal, 14).padding(.vertical, 10)
-                                        .background(m.fromId == device.account?.id
-                                                    ? pink : Color.gray.opacity(0.15))
-                                        .foregroundColor(m.fromId == device.account?.id ? .white : .primary)
-                                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                                MessageContentView(device: device, recorder: voiceRecorder,
+                                    id: m.id, mine: m.fromId == device.account?.id,
+                                    text: m.text, kind: m.kind, seconds: m.seconds,
+                                    audio: m.audio, transcript: m.transcript,
+                                    readAt: m.readAt, recalled: m.recalled,
+                                    burnSeconds: m.burnSeconds, at: m.at) {
+                                    Task {
+                                        if await device.recallMessage(id: m.id) {
+                                            messages = await device.fetchMessages(withId: otherId)
+                                        }
                                     }
-                                    Text(timeText(Date(timeIntervalSince1970: m.at / 1000)))
-                                        .font(.caption2).foregroundColor(.secondary)
                                 }
                                 if m.fromId != device.account?.id { Spacer() }
                             }.id(m.id)
@@ -1794,9 +1994,9 @@ struct ChatPage: View {
                         .font(.title2).foregroundColor(pink)
                 }
                 if voiceMode {
-                    HoldToTalkBar(recorder: voiceRecorder) { base64, secs in
+                    HoldToTalkBar(recorder: voiceRecorder) { base64, secs, transcript in
                         Task {
-                            if await device.sendVoice(toId: otherId, audioBase64: base64, seconds: secs) {
+                            if await device.sendVoice(toId: otherId, audioBase64: base64, seconds: secs, transcript: transcript) {
                                 messages = await device.fetchMessages(withId: otherId)
                             }
                         }
@@ -1804,6 +2004,9 @@ struct ChatPage: View {
                 } else {
                 Button { showStickers.toggle() } label: {
                     Image(systemName: "face.smiling").font(.title2).foregroundColor(pink)
+                }
+                PhotosPicker(selection: $pickerItem, matching: .images) {
+                    Image(systemName: "photo").font(.title2).foregroundColor(pink)
                 }
                 TextField("发消息给\(otherName)", text: $draft)
                     .textFieldStyle(.roundedBorder)
@@ -1818,6 +2021,17 @@ struct ChatPage: View {
         .background(pageBg)
         .navigationTitle(otherName)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: pickerItem) { _, item in
+            guard let item = item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let base64 = compressedImageBase64(data),
+                   await device.sendImage(toId: otherId, base64: base64) {
+                    messages = await device.fetchMessages(withId: otherId)
+                }
+                pickerItem = nil
+            }
+        }
         .task {
             while !Task.isCancelled {
                 messages = await device.fetchMessages(withId: otherId)
@@ -2487,6 +2701,24 @@ struct SettingsPage: View {
                         Button("取消学校位置", role: .destructive) { device.clearPlace("school") }
                     }
                 }
+                Section("阅后即焚") {
+                    Toggle("阅后即焚", isOn: Binding(
+                        get: { device.burnOn },
+                        set: { device.burnOn = $0
+                               UserDefaults.standard.set($0, forKey: "burnOn") }))
+                    if device.burnOn {
+                        Picker("时长", selection: Binding(
+                            get: { device.burnSeconds },
+                            set: { device.burnSeconds = $0
+                                   UserDefaults.standard.set($0, forKey: "burnSeconds") })) {
+                            Text("看完删").tag(0)
+                            Text("5 秒后删").tag(5)
+                            Text("10 秒后删").tag(10)
+                            Text("30 秒后删").tag(30)
+                            Text("60 秒后删").tag(60)
+                        }
+                    }
+                }
                 Section("我的状态牌") {
                     Picker("状态", selection: Binding(
                         get: { device.myStatus },
@@ -2651,6 +2883,7 @@ struct GroupChatPage: View {
     @State private var showStickers = false
     @State private var voiceMode = false
     @StateObject private var voiceRecorder = ChatVoiceRecorder()
+    @State private var pickerItem: PhotosPickerItem? = nil
     let stickers = ["❤️", "🥰", "😘", "🤗", "😂", "🥺", "😴", "👍", "🎉", "🌙", "☀️", "🍚"]
     var body: some View {
         VStack(spacing: 0) {
@@ -2666,16 +2899,18 @@ struct GroupChatPage: View {
                                 if m.fromId != device.account?.id {
                                     Text(m.fromName).font(.caption).foregroundColor(.secondary)
                                 }
-                                Text(m.text.hasPrefix("[贴图]") ? String(m.text.dropFirst(4)) : m.text)
-                                    .font(m.text.hasPrefix("[贴图]") ? .system(size: 56) : .body)
-                                    .padding(.horizontal, 14).padding(.vertical, 10)
-                                    .background(m.fromId == device.account?.id
-                                                ? pink : Color.gray.opacity(0.15))
-                                    .foregroundColor(m.fromId == device.account?.id ? .white : .primary)
-                                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                                MessageContentView(device: device, recorder: voiceRecorder,
+                                    id: m.id, mine: m.fromId == device.account?.id,
+                                    text: m.text, kind: m.kind, seconds: m.seconds,
+                                    audio: m.audio, transcript: m.transcript,
+                                    readAt: m.readAt, recalled: m.recalled,
+                                    burnSeconds: m.burnSeconds, at: m.at) {
+                                    Task {
+                                        if await device.recallGroupMessage(id: m.id) {
+                                            messages = await device.fetchGroupMessages(groupId: group.id)
+                                        }
+                                    }
                                 }
-                                Text(timeText(Date(timeIntervalSince1970: m.at / 1000)))
-                                    .font(.caption2).foregroundColor(.secondary)
                             }
                             if m.fromId != device.account?.id { Spacer() }
                         }
@@ -2702,9 +2937,9 @@ struct GroupChatPage: View {
                         .font(.title2).foregroundColor(pink)
                 }
                 if voiceMode {
-                    HoldToTalkBar(recorder: voiceRecorder) { base64, secs in
+                    HoldToTalkBar(recorder: voiceRecorder) { base64, secs, transcript in
                         Task {
-                            if await device.sendGroupVoice(groupId: group.id, audioBase64: base64, seconds: secs) {
+                            if await device.sendGroupVoice(groupId: group.id, audioBase64: base64, seconds: secs, transcript: transcript) {
                                 messages = await device.fetchGroupMessages(groupId: group.id)
                             }
                         }
@@ -2712,6 +2947,9 @@ struct GroupChatPage: View {
                 } else {
                 Button { showStickers.toggle() } label: {
                     Image(systemName: "face.smiling").font(.title2).foregroundColor(pink)
+                }
+                PhotosPicker(selection: $pickerItem, matching: .images) {
+                    Image(systemName: "photo").font(.title2).foregroundColor(pink)
                 }
                 TextField("发消息到\(group.name)", text: $draft)
                     .textFieldStyle(.roundedBorder)
@@ -2735,11 +2973,325 @@ struct GroupChatPage: View {
         .background(pageBg)
         .navigationTitle(group.name)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: pickerItem) { _, item in
+            guard let item = item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let base64 = compressedImageBase64(data),
+                   await device.sendGroupImage(groupId: group.id, base64: base64) {
+                    messages = await device.fetchGroupMessages(groupId: group.id)
+                }
+                pickerItem = nil
+            }
+        }
         .task {
             while !Task.isCancelled {
                 messages = await device.fetchGroupMessages(groupId: group.id)
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
+        }
+    }
+}
+
+// MARK: - Partner profile card (tap partner avatar)
+struct PartnerCardPage: View {
+    @ObservedObject var device: DeviceState
+    @Environment(\.dismiss) var dismiss
+    @State private var common: [ServerUser] = []
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    if let partner = device.partner {
+                        let pp = partner.presence
+                        ZStack {
+                            Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55))
+                                .frame(width: 120, height: 120)
+                                .overlay(Circle().stroke(
+                                    LinearGradient(colors: [pink, Color(red: 0.45, green: 0.85, blue: 0.55)],
+                                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                                    lineWidth: 4))
+                                .shadow(color: pink.opacity(0.35), radius: 12, y: 4)
+                            Text(String(partner.name.prefix(1)))
+                                .font(.system(size: 52, weight: .bold)).foregroundColor(.white)
+                        }
+                        Text(partner.name).font(.title.bold())
+                        Text(device.partnerScreenText).font(.headline).foregroundColor(pink)
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                            infoCard("相距", device.partnerDistanceText ?? "暂无")
+                            infoCard("最后在线", device.partnerLastOnlineText)
+                            infoCard("电量", (pp?.battery.map { "\($0)%" } ?? "暂无")
+                                     + ((pp?.charging ?? false) ? " · 充电中" : ""))
+                            infoCard("在哪", pp?.place ?? "暂无")
+                            infoCard("步数", pp?.steps.map { "\($0) 步" } ?? "暂无")
+                            infoCard("网络", pp?.network ?? "暂无")
+                            infoCard("到家离家", device.partnerHomeText)
+                            infoCard("状态", pp?.status ?? "暂无")
+                        }
+                        if let pp = pp, let lat = pp.lat, let lon = pp.lon {
+                            Button {
+                                if let url = URL(string: "http://maps.apple.com/?daddr=\(lat),\(lon)&dirflg=d") {
+                                    UIApplication.shared.open(url)
+                                }
+                            } label: {
+                                Label("导航到\(partner.name)（苹果地图）",
+                                      systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
+                                    .background(Color(red: 0.45, green: 0.85, blue: 0.55))
+                                    .foregroundColor(.white).clipShape(Capsule())
+                            }.buttonStyle(PressStyle())
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("共同好友").font(.headline)
+                            Text(common.isEmpty ? "暂无" : common.map { $0.name }.joined(separator: "、"))
+                                .foregroundColor(.secondary)
+                            Text("共同去过的地方").font(.headline)
+                            Text(device.commonPlaces.isEmpty ? "暂无"
+                                 : device.commonPlaces.joined(separator: "、"))
+                                .foregroundColor(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        NotBoundView(what: "资料卡")
+                    }
+                }.padding(20)
+            }
+            .background(pageBg)
+            .navigationTitle("对方资料")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task {
+                if let partner = device.partner {
+                    common = await device.fetchCommonFriends(withId: partner.id)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Distance history chart (real presence history from backend)
+struct DistanceHistoryView: View {
+    @ObservedObject var device: DeviceState
+    @State private var points: [DistancePoint] = []
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("距离历史").font(.headline)
+            if points.isEmpty {
+                Text("暂无").foregroundColor(.secondary)
+            } else {
+                let maxMeters = max(points.map { $0.meters }.max() ?? 1, 1)
+                HStack(alignment: .bottom, spacing: 3) {
+                    ForEach(Array(points.suffix(40))) { pt in
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(pink.opacity(0.75))
+                            .frame(height: max(6, CGFloat(pt.meters) / CGFloat(maxMeters) * 90))
+                            .frame(maxWidth: .infinity)
+                    }
+                }.frame(height: 96)
+                if let last = points.last {
+                    Text("最近 \(last.meters < 1000 ? "\(last.meters) 米" : String(format: "%.1f 公里", Double(last.meters) / 1000))")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+        }
+        .padding(16).background(.white).clipShape(RoundedRectangle(cornerRadius: 20))
+        .task { points = await device.fetchDistanceHistory() }
+    }
+}
+
+// MARK: - Watch together: synced video URL, play/pause, position
+struct WatchTogetherPage: View {
+    @ObservedObject var device: DeviceState
+    @Environment(\.dismiss) var dismiss
+    @State private var urlText = ""
+    @State private var player: AVPlayer? = nil
+    @State private var playing = false
+    @State private var lastAppliedAt: Double = 0
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    TextField("视频链接（mp4）", text: $urlText)
+                        .textFieldStyle(.roundedBorder)
+                        .autocapitalization(.none)
+                    Button("同步播放") { start(url: urlText, position: 0, play: true, push: true) }
+                        .font(.headline).foregroundColor(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .background(pink).clipShape(Capsule())
+                        .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if let player = player {
+                    VideoPlayer(player: player)
+                        .frame(height: 240).clipShape(RoundedRectangle(cornerRadius: 20))
+                    HStack(spacing: 12) {
+                        Button(playing ? "暂停" : "播放") {
+                            if playing { player.pause() } else { player.play() }
+                            playing.toggle()
+                            pushState()
+                        }
+                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 13)
+                        .background(pink).foregroundColor(.white).clipShape(Capsule())
+                        Button("同步进度") { pushState() }
+                            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 13)
+                            .background(pink.opacity(0.12)).foregroundColor(pink)
+                            .clipShape(Capsule())
+                    }
+                } else {
+                    Spacer()
+                    EmptyState(icon: "play.rectangle", text: "暂无视频")
+                    Spacer()
+                }
+            }
+            .padding(16).background(pageBg)
+            .navigationTitle("一起看视频")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { player?.pause(); dismiss() }
+                }
+            }
+            .task {
+                while !Task.isCancelled {
+                    if let watch = await device.fetchWatch(),
+                       let updatedAt = watch.updatedAt, updatedAt > lastAppliedAt,
+                       watch.updatedBy != device.account?.id,
+                       let url = watch.url, !url.isEmpty {
+                        lastAppliedAt = updatedAt
+                        urlText = url
+                        start(url: url, position: watch.position, play: watch.playing, push: false)
+                    }
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+            }
+        }
+    }
+    func start(url: String, position: Double, play: Bool, push: Bool) {
+        guard let videoURL = URL(string: url.trimmingCharacters(in: .whitespaces)) else { return }
+        if player == nil || urlText != url {
+            player = AVPlayer(url: videoURL)
+        }
+        player?.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+        if play { player?.play() } else { player?.pause() }
+        playing = play
+        if push { pushState() }
+    }
+    func pushState() {
+        let position = player?.currentTime().seconds ?? 0
+        Task { await device.updateWatch(url: urlText, playing: playing, position: position) }
+    }
+}
+
+// MARK: - Video call beauty filter (own camera preview, adjustable)
+final class BeautyCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    @Published var image: UIImage? = nil
+    @Published var level: Double = 0.5
+    private let session = AVCaptureSession()
+    private let context = CIContext()
+    private let queue = DispatchQueue(label: "beauty")
+
+    func start() {
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            guard let self = self, granted else { return }
+            self.queue.async {
+                self.session.sessionPreset = .medium
+                guard let device = AVCaptureDevice.default(.builtInWideAngleCamera,
+                                                           for: .video, position: .front),
+                      let input = try? AVCaptureDeviceInput(device: device),
+                      self.session.canAddInput(input) else { return }
+                self.session.addInput(input)
+                let output = AVCaptureVideoDataOutput()
+                output.setSampleBufferDelegate(self, queue: self.queue)
+                if self.session.canAddOutput(output) { self.session.addOutput(output) }
+                self.session.startRunning()
+            }
+        }
+    }
+    func stop() {
+        queue.async { self.session.stopRunning() }
+    }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        var ci = CIImage(cvPixelBuffer: buffer)
+        // Beauty: soft blur blended back + slight brightness/saturation.
+        if level > 0.01,
+           let blur = CIFilter(name: "CIGaussianBlur",
+                               parameters: [kCIInputImageKey: ci,
+                                            kCIInputRadiusKey: level * 6])?.outputImage?
+               .cropped(to: ci.extent),
+           let blend = CIFilter(name: "CIBlendWithAlphaMask",
+                                parameters: [kCIInputImageKey: blur,
+                                             kCIInputBackgroundImageKey: ci,
+                                             kCIInputMaskImageKey: CIImage(color: CIColor(
+                                                red: 1, green: 1, blue: 1, alpha: level * 0.55))
+                                                .cropped(to: ci.extent)])?.outputImage {
+            ci = blend
+        }
+        if let color = CIFilter(name: "CIColorControls",
+                                parameters: [kCIInputImageKey: ci,
+                                             kCIInputBrightnessKey: level * 0.06,
+                                             kCIInputSaturationKey: 1 + level * 0.15])?.outputImage {
+            ci = color
+        }
+        guard let cg = context.createCGImage(ci, from: ci.extent) else { return }
+        let ui = UIImage(cgImage: cg, scale: 1, orientation: .right)
+        DispatchQueue.main.async { self.image = ui }
+    }
+}
+
+struct VideoCallPage: View {
+    @ObservedObject var device: DeviceState
+    @Environment(\.dismiss) var dismiss
+    @StateObject private var camera = BeautyCamera()
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 24).fill(Color.black)
+                    if let image = camera.image {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .clipShape(RoundedRectangle(cornerRadius: 24))
+                    } else {
+                        VStack(spacing: 10) {
+                            Image(systemName: "video.slash").font(.largeTitle).foregroundColor(.white)
+                            Text("摄像头未开启").foregroundColor(.white)
+                        }
+                    }
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Text(device.partner?.name ?? "")
+                                .font(.caption.bold()).foregroundColor(.white)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Color.black.opacity(0.45)).clipShape(Capsule())
+                        }
+                        Spacer()
+                    }.padding(14)
+                }
+                .frame(maxHeight: .infinity)
+                .clipped()
+                HStack(spacing: 12) {
+                    Text("美颜").font(.headline)
+                    Slider(value: $camera.level, in: 0...1).tint(pink)
+                    Text("\(Int(camera.level * 100))").font(.subheadline.bold())
+                        .frame(width: 36)
+                }
+                Button {
+                    camera.stop(); dismiss()
+                } label: {
+                    Label("挂断", systemImage: "phone.down.fill")
+                        .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 15)
+                        .background(Color.red).foregroundColor(.white).clipShape(Capsule())
+                }
+            }
+            .padding(16).background(pageBg)
+            .navigationTitle("视频通话")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear { camera.start() }
+            .onDisappear { camera.stop() }
         }
     }
 }
