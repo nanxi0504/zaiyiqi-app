@@ -6,6 +6,7 @@ import Network
 import HealthKit
 import ActivityKit
 import UIKit
+import AVFoundation
 
 let pink = Color(red: 1.0, green: 0.36, blue: 0.54)
 let mint = Color(red: 0.85, green: 0.96, blue: 0.88)
@@ -55,6 +56,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var homeCoordinate: CLLocationCoordinate2D? = nil
     @Published var anniversary: Date? = nil
     let openedAt = Date()
+    @Published var isBound = false   // true only after real partner binding via backend
 
     private let manager = CLLocationManager()
     private let pedometer = CMPedometer()
@@ -118,7 +120,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         etaOn = d.bool(forKey: "etaOn")
         if let data = d.data(forKey: "trackPoints"),
            let decoded = try? JSONDecoder().decode([TrackPoint].self, from: data) {
-            trackPoints = decoded.filter { $0.date > Date().addingTimeInterval(-7 * 86400) }
+            trackPoints = decoded.filter { $0.date > Date().addingTimeInterval(-30 * 86400) }
         }
         if d.object(forKey: "unlockRecordStart") == nil {
             d.set(Date(), forKey: "unlockRecordStart")
@@ -246,6 +248,30 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         return meters < 1000 ? "\(Int(meters)) 米" : String(format: "%.1f 公里", meters / 1000)
     }
+
+    // MARK: history track (own recorded locations, kept 30 days)
+    func track(on day: Date) -> [TrackPoint] {
+        trackPoints.filter { Calendar.current.isDate($0.date, inSameDayAs: day) }
+    }
+    func trackDistanceText(on day: Date) -> String {
+        let pts = track(on: day)
+        guard pts.count > 1 else { return "暂无" }
+        var meters: Double = 0
+        for i in 1..<pts.count {
+            meters += CLLocation(latitude: pts[i].lat, longitude: pts[i].lon)
+                .distance(from: CLLocation(latitude: pts[i-1].lat, longitude: pts[i-1].lon))
+        }
+        return meters < 1000 ? "\(Int(meters)) 米" : String(format: "%.1f 公里", meters / 1000)
+    }
+    func visitedPlaces(on day: Date) -> [String] {
+        var seen: [String] = []
+        for e in events.reversed()
+        where e.title.hasPrefix("到达了") && Calendar.current.isDate(e.date, inSameDayAs: day) {
+            let place = String(e.title.dropFirst(3))
+            if seen.last != place { seen.append(place) }
+        }
+        return seen
+    }
     var emergencyText: String {
         guard let loc = location else { return "我需要帮助，但佘还没定位到我的位置" }
         let lat = loc.coordinate.latitude, lon = loc.coordinate.longitude
@@ -265,7 +291,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         trackPoints.append(TrackPoint(lat: loc.coordinate.latitude,
                                       lon: loc.coordinate.longitude, date: Date()))
-        trackPoints = trackPoints.filter { $0.date > Date().addingTimeInterval(-7 * 86400) }
+        trackPoints = trackPoints.filter { $0.date > Date().addingTimeInterval(-30 * 86400) }
         if let data = try? JSONEncoder().encode(trackPoints) {
             UserDefaults.standard.set(data, forKey: "trackPoints")
         }
@@ -411,6 +437,7 @@ struct RootView: View {
             FeedPage(device: device).tabItem { Label("动态", systemImage: "clock") }
             ReportPage(device: device).tabItem { Label("报告", systemImage: "chart.bar") }
             ChatListPage().tabItem { Label("聊天", systemImage: "bubble.left.and.bubble.right") }
+            SharedListPage().tabItem { Label("清单", systemImage: "checklist") }
         }
         .tint(pink)
         .onAppear { device.requestLocation(); device.refreshBattery() }
@@ -487,6 +514,7 @@ struct MapPage: View {
     @State private var centeredOnce = false
     @State private var showTrack = false
     @State private var liveActivityOn = false
+    @State private var showFindAlert = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -577,6 +605,9 @@ struct MapPage: View {
                 }.padding(20).presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showTrack) { TrackPage(device: device) }
+            .alert("还没绑定对方", isPresented: $showFindAlert) {
+                Button("好", role: .cancel) {}
+            } message: { Text("绑定对方之后，点这里对方手机会响铃震动。现在还没绑定，对方手机不会响。") }
         }
     }
 
@@ -627,6 +658,13 @@ struct MapPage: View {
         .padding(.horizontal, 12).padding(.top, 8)
     }
 
+    func headerAvatar(_ initial: String, _ color: Color) -> some View {
+        ZStack {
+            Circle().fill(color).frame(width: 48, height: 48)
+                .overlay(Circle().stroke(.white, lineWidth: 3)).shadow(radius: 4)
+            Text(initial).font(.headline.bold()).foregroundColor(.white)
+        }
+    }
     var header: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 2) {
@@ -636,10 +674,22 @@ struct MapPage: View {
                 Text(accuracyLine).font(.caption2).foregroundColor(.secondary)
             }
             Spacer()
-            HStack(spacing: -6) {
-                Image(systemName: "heart.fill").font(.system(size: 44)).foregroundColor(pink)
-                Image(systemName: "heart.fill").font(.system(size: 34))
-                    .foregroundColor(Color(red: 0.45, green: 0.85, blue: 0.55)).offset(y: 12)
+            if device.isBound {
+                // Bound couple: two avatars, heart between, ECG line beating beside.
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        headerAvatar("我", pink)
+                        Image(systemName: "heart.fill").font(.system(size: 22)).foregroundColor(pink)
+                        headerAvatar("她", Color(red: 0.45, green: 0.85, blue: 0.55))
+                    }
+                    ECGLine().frame(width: 110, height: 24)
+                }
+            } else {
+                // Unbound: only my avatar, no fake partner.
+                VStack(spacing: 4) {
+                    headerAvatar("我", pink)
+                    Text("等待绑定").font(.caption2).foregroundColor(.secondary)
+                }
             }
         }
         .padding(16)
@@ -744,7 +794,7 @@ struct MapPage: View {
                             Text("正在开车，状态自动显示开车中").font(.caption).foregroundColor(.secondary)
                         }
                         HStack(spacing: 10) {
-                            smallButton("今日轨迹", "map.fill") { showTrack = true }
+                            smallButton("轨迹", "map.fill") { showTrack = true }
                             ShareLink(item: device.emergencyText) {
                                 Label("紧急求助", systemImage: "sos.circle.fill")
                                     .font(.subheadline.bold())
@@ -768,6 +818,7 @@ struct MapPage: View {
                             get: { device.etaOn },
                             set: { device.setEta($0) }))
                         infoCard("对方最后在线", "还没绑定对方")
+                        bigButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindAlert = true }
                         NotBoundView(what: "位置和状态")
                       }
                       Group {
@@ -955,6 +1006,18 @@ struct ChatListPage: View {
                     }
                 } header: { Text("置顶") }
                 Section {
+                    NavigationLink { VoicePage() } label: {
+                        HStack(spacing: 12) {
+                            ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 52, height: 52)
+                                Image(systemName: "mic.fill").foregroundColor(.white) }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("语音消息").font(.headline)
+                                Text("录音保存，绑定后发给对方").font(.caption).foregroundColor(.secondary)
+                            }
+                        }.padding(.vertical, 4)
+                    }
+                } header: { Text("语音") }
+                Section {
                     Text("暂无好友").foregroundColor(.secondary)
                 } header: { Text("好友") }
             }
@@ -990,39 +1053,336 @@ struct SheActivityAttributes: ActivityAttributes {
     }
 }
 
-// MARK: - Today's track from own recorded locations
+// MARK: - Track: today and history from own recorded locations
 struct TrackPage: View {
     @ObservedObject var device: DeviceState
+    @State private var day = Calendar.current.startOfDay(for: Date())
+    var points: [TrackPoint] { device.track(on: day) }
+    var isToday: Bool { Calendar.current.isDateInToday(day) }
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                if device.todayTrack.count > 1 {
-                    Map {
-                        MapPolyline(coordinates: device.todayTrack.map {
-                            CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon)
-                        }).stroke(pink, lineWidth: 4)
-                        if let last = device.todayTrack.last {
-                            Annotation("我", coordinate: CLLocationCoordinate2D(latitude: last.lat, longitude: last.lon)) {
-                                Circle().fill(pink).frame(width: 16, height: 16)
-                                    .overlay(Circle().stroke(.white, lineWidth: 3))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    DatePicker("选日期", selection: $day,
+                               in: ...Date(), displayedComponents: .date)
+                        .datePickerStyle(.compact)
+                    if points.count > 1 {
+                        Map {
+                            MapPolyline(coordinates: points.map {
+                                CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon)
+                            }).stroke(pink, lineWidth: 4)
+                            if let first = points.first {
+                                Annotation("出发", coordinate: CLLocationCoordinate2D(latitude: first.lat, longitude: first.lon)) {
+                                    Circle().fill(Color.green).frame(width: 14, height: 14)
+                                        .overlay(Circle().stroke(.white, lineWidth: 3))
+                                }
+                            }
+                            if let last = points.last {
+                                Annotation(isToday ? "我" : "最后", coordinate: CLLocationCoordinate2D(latitude: last.lat, longitude: last.lon)) {
+                                    Circle().fill(pink).frame(width: 16, height: 16)
+                                        .overlay(Circle().stroke(.white, lineWidth: 3))
+                                }
                             }
                         }
+                        .frame(height: 360).clipShape(RoundedRectangle(cornerRadius: 24))
+                    } else {
+                        Text(isToday ? "今天轨迹还太少，带着手机走一走就有路线了"
+                                     : "这天暂无轨迹记录")
+                            .foregroundColor(.secondary).frame(maxWidth: .infinity).padding(.vertical, 40)
                     }
-                    .frame(height: 360).clipShape(RoundedRectangle(cornerRadius: 24))
-                } else {
-                    Text("今天轨迹还太少，带着手机走一走就有路线了")
-                        .foregroundColor(.secondary).frame(maxWidth: .infinity).padding(.vertical, 40)
+                    infoCard(isToday ? "今日路程（本机记录）" : "这天路程（本机记录）",
+                             device.trackDistanceText(on: day))
+                    Text(isToday ? "今天去过哪" : "这天去过哪").font(.headline)
+                    let places = device.visitedPlaces(on: day)
+                    Text(places.isEmpty ? "暂无记录" : places.joined(separator: " \u{2192} "))
+                        .foregroundColor(.secondary)
+                    Text("轨迹只记在这台手机上，保留最近 30 天")
+                        .font(.caption).foregroundColor(.secondary)
                 }
-                infoCard("今日路程（本机记录）", device.todayTrackDistanceText)
-                Text("今天去过哪").font(.headline)
-                Text(device.visitedPlaces.isEmpty ? "暂无记录" : device.visitedPlaces.joined(separator: " → "))
-                    .foregroundColor(.secondary)
+                .padding(16)
+            }
+            .background(pageBg)
+            .navigationTitle("轨迹")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+// MARK: - Voice messages: record / play / save on this phone.
+// Sending needs binding + backend; unbound never pretends a send succeeded.
+struct VoiceMemo: Identifiable {
+    var id: String { url.lastPathComponent }
+    var url: URL
+    var date: Date
+    var seconds: Int
+}
+
+final class VoiceStore: NSObject, ObservableObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
+    @Published var memos: [VoiceMemo] = []
+    @Published var recording = false
+    @Published var playingID: String? = nil
+    @Published var recordSeconds = 0
+    @Published var micDenied = false
+    private var recorder: AVAudioRecorder?
+    private var player: AVAudioPlayer?
+    private var timer: Timer?
+
+    var dir: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let d = docs.appendingPathComponent("voice", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    override init() { super.init(); reload() }
+    func reload() {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        memos = files.filter { $0.pathExtension == "m4a" }.map { url in
+            let date = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date()
+            let secs = Int(AVURLAsset(url: url).duration.seconds.rounded())
+            return VoiceMemo(url: url, date: date, seconds: max(secs, 1))
+        }.sorted { $0.date > $1.date }
+    }
+    func toggleRecord() {
+        if recording { stopRecord(); return }
+        AVAudioApplication.requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if !granted { self.micDenied = true; return }
+                self.startRecord()
+            }
+        }
+    }
+    private func startRecord() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        try? session.setActive(true)
+        let name = "voice-\(Int(Date().timeIntervalSince1970)).m4a"
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 44100,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+        ]
+        recorder = try? AVAudioRecorder(url: dir.appendingPathComponent(name), settings: settings)
+        recorder?.delegate = self
+        guard recorder?.record() == true else { return }
+        recording = true
+        recordSeconds = 0
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.recordSeconds += 1
+        }
+    }
+    private func stopRecord() {
+        recorder?.stop()
+        recorder = nil
+        recording = false
+        timer?.invalidate(); timer = nil
+        reload()
+    }
+    func togglePlay(_ memo: VoiceMemo) {
+        if playingID == memo.id {
+            player?.stop(); player = nil; playingID = nil; return
+        }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
+        player = try? AVAudioPlayer(contentsOf: memo.url)
+        player?.delegate = self
+        if player?.play() == true { playingID = memo.id }
+    }
+    func delete(_ memo: VoiceMemo) {
+        if playingID == memo.id { player?.stop(); playingID = nil }
+        try? FileManager.default.removeItem(at: memo.url)
+        reload()
+    }
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async { self.playingID = nil }
+    }
+}
+
+struct VoicePage: View {
+    @StateObject var store = VoiceStore()
+    @State private var showSendAlert = false
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("还没绑定对方，语音先录好保存在这台手机，绑定后才能发给对方")
+                .font(.caption).foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            if store.memos.isEmpty {
                 Spacer()
+                Text("暂无语音，点下面按钮录一条").foregroundColor(.secondary)
+                Spacer()
+            } else {
+                List {
+                    ForEach(store.memos) { memo in
+                        HStack(spacing: 12) {
+                            Button { store.togglePlay(memo) } label: {
+                                Image(systemName: store.playingID == memo.id
+                                      ? "stop.circle.fill" : "play.circle.fill")
+                                    .font(.system(size: 36)).foregroundColor(pink)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("语音 \(memo.seconds) 秒").font(.headline)
+                                Text(timeText(memo.date)).font(.caption).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button("发给对方") { showSendAlert = true }
+                                .font(.subheadline.bold()).foregroundColor(pink)
+                        }.padding(.vertical, 4)
+                    }
+                    .onDelete { idx in
+                        for i in idx { store.delete(store.memos[i]) }
+                    }
+                }
+                .listStyle(.plain)
+            }
+            Button { store.toggleRecord() } label: {
+                Label(store.recording ? "停止录音 \(store.recordSeconds) 秒" : "开始录音",
+                      systemImage: store.recording ? "stop.fill" : "mic.fill")
+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 16)
+                    .background(store.recording ? Color.red : pink)
+                    .foregroundColor(.white).clipShape(Capsule())
+            }
+            if store.micDenied {
+                Text("麦克风权限没开，去设置里给佘开麦克风")
+                    .font(.caption).foregroundColor(.red)
+            }
+        }
+        .padding(16)
+        .background(pageBg)
+        .navigationTitle("语音消息")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("还没绑定对方", isPresented: $showSendAlert) {
+            Button("好", role: .cancel) {}
+        } message: { Text("语音已经保存在这台手机。绑定对方之后才能发过去，现在没有发送。") }
+    }
+}
+
+// MARK: - Shared list: local now, syncs to partner after binding
+struct ListItem: Identifiable, Codable {
+    var id = UUID()
+    var text: String
+    var kind: String   // 要买 / 要做
+    var done: Bool
+    var date: Date
+}
+
+struct SharedListPage: View {
+    @State private var items: [ListItem] = []
+    @State private var draft = ""
+    @State private var kind = "要买"
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Text("还没绑定对方，清单先保存在这台手机，绑定后两个人同步")
+                    .font(.caption).foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                Picker("类型", selection: $kind) {
+                    Text("要买").tag("要买")
+                    Text("要做").tag("要做")
+                }.pickerStyle(.segmented)
+                HStack(spacing: 10) {
+                    TextField(kind == "要买" ? "要买什么" : "要做什么", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                    Button("加上") { add() }
+                        .font(.headline).foregroundColor(.white)
+                        .padding(.horizontal, 18).padding(.vertical, 9)
+                        .background(pink).clipShape(Capsule())
+                }
+                if items.isEmpty {
+                    Spacer()
+                    Text("清单是空的").foregroundColor(.secondary)
+                    Spacer()
+                } else {
+                    List {
+                        ForEach(items) { item in
+                            HStack(spacing: 12) {
+                                Button { toggle(item) } label: {
+                                    Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3).foregroundColor(item.done ? pink : .gray)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.text)
+                                        .strikethrough(item.done)
+                                        .foregroundColor(item.done ? .secondary : .primary)
+                                    Text(item.kind).font(.caption).foregroundColor(.secondary)
+                                }
+                            }.padding(.vertical, 2)
+                        }
+                        .onDelete { idx in
+                            items.remove(atOffsets: idx)
+                            save()
+                        }
+                    }
+                    .listStyle(.plain)
+                }
             }
             .padding(16)
             .background(pageBg)
-            .navigationTitle("今日轨迹")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("共享清单")
+            .onAppear { load() }
+        }
+    }
+    func add() {
+        let text = draft.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return }
+        items.insert(ListItem(text: text, kind: kind, done: false, date: Date()), at: 0)
+        draft = ""
+        save()
+    }
+    func toggle(_ item: ListItem) {
+        if let i = items.firstIndex(where: { $0.id == item.id }) {
+            items[i].done.toggle()
+            save()
+        }
+    }
+    func load() {
+        if let data = UserDefaults.standard.data(forKey: "sharedList"),
+           let decoded = try? JSONDecoder().decode([ListItem].self, from: data) {
+            items = decoded
+        }
+    }
+    func save() {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: "sharedList")
+        }
+    }
+}
+
+// MARK: - Find partner phone: needs binding + backend push.
+// Unbound UI says so; this entry point is where the push call goes once bound.
+enum FindPhone {
+    static func requestRingPartner() -> Bool {
+        // No binding/backend yet: return false so UI never claims partner phone rang.
+        return false
+    }
+}
+
+// MARK: - ECG heartbeat line animation (bound couple header)
+struct ECGLine: View {
+    @State private var phase: CGFloat = 0
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width, h = geo.size.height, mid = h / 2
+            Path { p in
+                p.move(to: CGPoint(x: 0, y: mid))
+                p.addLine(to: CGPoint(x: w * 0.30, y: mid))
+                p.addLine(to: CGPoint(x: w * 0.38, y: mid - h * 0.18))
+                p.addLine(to: CGPoint(x: w * 0.46, y: mid))
+                p.addLine(to: CGPoint(x: w * 0.52, y: mid + h * 0.28))
+                p.addLine(to: CGPoint(x: w * 0.58, y: mid - h * 0.48))
+                p.addLine(to: CGPoint(x: w * 0.64, y: mid + h * 0.12))
+                p.addLine(to: CGPoint(x: w * 0.70, y: mid))
+                p.addLine(to: CGPoint(x: w, y: mid))
+            }
+            .trim(from: 0, to: phase)
+            .stroke(pink, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+        }
+        .onAppear {
+            withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) {
+                phase = 1
+            }
         }
     }
 }
