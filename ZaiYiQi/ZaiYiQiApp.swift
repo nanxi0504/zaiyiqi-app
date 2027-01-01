@@ -875,7 +875,9 @@ struct MeResponse: Codable {
     var me: ServerUser; var partner: PartnerInfo?
     var friends: [FriendInfo]; var couplePending: [CouplePending]
     var groups: [GroupInfo]?
+    var ring: RingInfo?
 }
+struct RingInfo: Codable { var fromId: Int; var fromName: String; var at: Double }
 struct AuthResponse: Codable { var token: String; var id: Int; var name: String; var code: String }
 struct ChatMessage: Codable, Identifiable { var id: Int; var fromId: Int; var toId: Int; var text: String; var at: Double; var kind: String?; var seconds: Int?; var audio: String?; var readAt: Double?; var recalled: Bool?; var transcript: String?; var burnSeconds: Int? }
 struct MessagesResponse: Codable { var messages: [ChatMessage] }
@@ -972,6 +974,7 @@ extension DeviceState {
                 self.serverFriends = r.friends
                 self.couplePending = r.couplePending
                 self.groups = r.groups ?? []
+                self.handleRing(r.ring)
                 self.checkPartnerAlerts()
                 self.syncWidgetData()
                 self.loadPartnerTimeZone()
@@ -987,6 +990,30 @@ extension DeviceState {
         } catch { /* keep last real data, never invent */ }
     }
 
+    private var lastRingAt: Double = UserDefaults.standard.double(forKey: "lastRingAt")
+    func handleRing(_ ring: RingInfo?) {
+        guard let ring = ring, ring.at > lastRingAt,
+              Date().timeIntervalSince1970 * 1000 - ring.at < 120000 else { return }
+        lastRingAt = ring.at
+        UserDefaults.standard.set(ring.at, forKey: "lastRingAt")
+        for i in 0..<6 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.2) {
+                AudioServicesPlaySystemSound(1005)
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+            }
+        }
+        let content = UNMutableNotificationContent()
+        content.title = "\(ring.fromName) 在找你的手机"
+        content.body = "点开佘看看"
+        content.sound = .default
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "ring-\(Int(ring.at))", content: content, trigger: nil))
+    }
+    func ringPhone(toId: Int) async -> Bool {
+        struct R: Decodable { var ok: Bool }
+        do { let _: R = try await api("/api/ring", method: "POST", body: ["toId": toId]); return true }
+        catch { return false }
+    }
     func uploadPresence(force: Bool) {
         guard token != nil else { return }
         if !force, let last = lastPresenceUpload,
@@ -1330,6 +1357,7 @@ struct MapPage: View {
     @State private var showWatch = false
     @State private var showVideoCall = false
     @State private var showARFind = false
+    @State private var showFindPhone = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -1472,6 +1500,7 @@ struct MapPage: View {
             .sheet(isPresented: $showWatch) { WatchTogetherPage(device: device) }
             .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
             .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
+            .sheet(isPresented: $showFindPhone) { FindPhonePage(device: device) }
         }
     }
 
@@ -1675,7 +1704,7 @@ struct MapPage: View {
                     }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
-                        smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showBindPage = true }
+                        smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindPhone = true }
                         ShareLink(item: device.emergencyText) {
                             Label("紧急求助", systemImage: "sos.circle.fill")
                                 .font(.subheadline.bold())
@@ -1712,9 +1741,16 @@ struct MapPage: View {
 
 
 // MARK: - AR find partner: camera + floating avatar bubble + arrow to her bearing
+final class CameraPreviewView: UIView {
+    var previewLayer: AVCaptureVideoPreviewLayer?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        previewLayer?.frame = bounds
+    }
+}
 struct CameraPreview: UIViewRepresentable {
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
+    func makeUIView(context: Context) -> CameraPreviewView {
+        let view = CameraPreviewView(frame: .zero)
         view.backgroundColor = .black
         let session = AVCaptureSession()
         session.sessionPreset = .high
@@ -1724,20 +1760,69 @@ struct CameraPreview: UIViewRepresentable {
         }
         let layer = AVCaptureVideoPreviewLayer(session: session)
         layer.videoGravity = .resizeAspectFill
+        layer.frame = UIScreen.main.bounds
         view.layer.addSublayer(layer)
+        view.previewLayer = layer
         context.coordinator.session = session
-        context.coordinator.layer = layer
         DispatchQueue.global(qos: .userInitiated).async { session.startRunning() }
         return view
     }
-    func updateUIView(_ view: UIView, context: Context) {
-        context.coordinator.layer?.frame = view.bounds
+    func updateUIView(_ view: CameraPreviewView, context: Context) {
+        view.previewLayer?.frame = view.bounds
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
     final class Coordinator {
         var session: AVCaptureSession?
-        var layer: AVCaptureVideoPreviewLayer?
         deinit { session?.stopRunning() }
+    }
+}
+
+struct FindPhonePage: View {
+    @ObservedObject var device: DeviceState
+    @Environment(\.dismiss) private var dismiss
+    @State private var sentTo: Int? = nil
+    var candidates: [(id: Int, name: String, isPartner: Bool)] {
+        var list: [(Int, String, Bool)] = []
+        if let partner = device.partner { list.append((partner.id, partner.name, true)) }
+        for f in device.serverFriends where f.status == "accepted" && f.id != device.partner?.id {
+            list.append((f.id, f.name, false))
+        }
+        return list
+    }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if candidates.isEmpty {
+                        EmptyState(icon: "person.2", text: "暂无好友")
+                    }
+                    ForEach(candidates, id: \.id) { c in
+                        Button {
+                            Task { if await device.ringPhone(toId: c.id) { sentTo = c.id } }
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    Circle().fill(pink).frame(width: 52, height: 52)
+                                    Text(String(c.name.prefix(1))).font(.headline.bold()).foregroundColor(.white)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(c.name).font(.headline).foregroundColor(.primary)
+                                    Text(c.isPartner ? "情侣" : "好友").font(.caption).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Label(sentTo == c.id ? "已响铃" : "响铃",
+                                      systemImage: "bell.and.waves.left.and.right.fill")
+                                    .font(.subheadline.bold()).foregroundColor(pink)
+                            }
+                            .padding(14).background(Color.gray.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 20))
+                        }.buttonStyle(PressStyle())
+                    }
+                }.padding(16)
+            }
+            .navigationTitle("找对方手机")
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
+        }
     }
 }
 
@@ -1796,10 +1881,9 @@ struct ARFindPage: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                if cameraOK {
-                    CameraPreview().ignoresSafeArea()
-                } else {
-                    Color.black.ignoresSafeArea()
+                CameraPreview().ignoresSafeArea()
+                if !cameraOK {
+                    Color.black.opacity(0.55).ignoresSafeArea()
                     VStack(spacing: 12) {
                         Image(systemName: "camera.fill").font(.largeTitle).foregroundColor(.white)
                         Text("开相机才能 AR 找人").foregroundColor(.white).font(.headline)
