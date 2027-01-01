@@ -6,90 +6,257 @@ import Network
 
 let pink = Color(red: 1.0, green: 0.36, blue: 0.54)
 let mint = Color(red: 0.85, green: 0.96, blue: 0.88)
+let pageBg = Color(red: 0.99, green: 0.96, blue: 0.97)
 
 @main
 struct ZaiYiQiApp: App {
     var body: some Scene { WindowGroup { RootView() } }
 }
 
-// MARK: - Device / location state (real device data where iOS allows)
+// MARK: - Own real device state. No partner/friend data exists until binding is built.
+struct OwnEvent: Identifiable, Codable {
+    var id = UUID()
+    var date: Date
+    var icon: String
+    var title: String
+    var detail: String
+}
+
 final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var location: CLLocation?
-    @Published var battery: Int = 96
+    @Published var placeName: String = "定位中"
+    @Published var authStatus: CLAuthorizationStatus = .notDetermined
+    @Published var battery: Int? = nil          // nil = unknown, never guessed
     @Published var charging = false
-    @Published var network = "WiFi"
-    @Published var steps = 0
+    @Published var network = "检测中"
+    @Published var stepsToday: Int? = nil
     @Published var speedKmh = 0
+    @Published var isDriving = false            // only true in a car / sustained fast speed
+    @Published var weatherText: String? = nil   // real weather at own location (Open-Meteo)
+    @Published var events: [OwnEvent] = []
+    @Published var homeCoordinate: CLLocationCoordinate2D? = nil
+    @Published var anniversary: Date? = nil
+    let openedAt = Date()
+
     private let manager = CLLocationManager()
     private let pedometer = CMPedometer()
+    private let activityManager = CMMotionActivityManager()
     private let monitor = NWPathMonitor()
+    private var automotive = false
+    private var sustainedFast = false
+    private var fastSince: Date? = nil
+    private var lastGeocoded: CLLocation? = nil
+    private var lastWeatherFetch: Date? = nil
+    private var lastPlace: String? = nil
 
     override init() {
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
+        authStatus = manager.authorizationStatus
         UIDevice.current.isBatteryMonitoringEnabled = true
         refreshBattery()
+        NotificationCenter.default.addObserver(self, selector: #selector(batteryChanged),
+            name: UIDevice.batteryStateDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(batteryChanged),
+            name: UIDevice.batteryLevelDidChangeNotification, object: nil)
         monitor.pathUpdateHandler = { [weak self] path in
             DispatchQueue.main.async {
-                self?.network = path.usesInterfaceType(.wifi) ? "WiFi" : "流量"
+                if path.status != .satisfied { self?.network = "无网络" }
+                else if path.usesInterfaceType(.wifi) { self?.network = "WiFi" }
+                else if path.usesInterfaceType(.cellular) { self?.network = "流量" }
+                else { self?.network = "已连接" }
             }
         }
         monitor.start(queue: DispatchQueue(label: "net"))
-        if CMPedometer.isStepCountingAvailable() {
-            let start = Calendar.current.startOfDay(for: Date())
-            pedometer.queryPedometerData(from: start, to: Date()) { [weak self] data, _ in
-                DispatchQueue.main.async { self?.steps = data?.numberOfSteps.intValue ?? 0 }
-            }
+        loadStored()
+        addEvent(icon: "app.badge", title: "打开了佘", detail: "本机记录")
+        startPedometer()
+        startActivity()
+    }
+
+    // MARK: stored own data
+    private func loadStored() {
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: "ownEvents"),
+           let decoded = try? JSONDecoder().decode([OwnEvent].self, from: data) {
+            events = decoded.filter { $0.date > Date().addingTimeInterval(-30 * 86400) }
+        }
+        if d.object(forKey: "homeLat") != nil {
+            homeCoordinate = CLLocationCoordinate2D(latitude: d.double(forKey: "homeLat"),
+                                                    longitude: d.double(forKey: "homeLon"))
+        }
+        if let t = d.object(forKey: "anniversary") as? Date { anniversary = t }
+    }
+    private func saveEvents() {
+        if let data = try? JSONEncoder().encode(events) {
+            UserDefaults.standard.set(data, forKey: "ownEvents")
         }
     }
+    func addEvent(icon: String, title: String, detail: String) {
+        DispatchQueue.main.async {
+            self.events.insert(OwnEvent(date: Date(), icon: icon, title: title, detail: detail), at: 0)
+            self.saveEvents()
+        }
+    }
+    func setHomeHere() {
+        guard let c = location?.coordinate else { return }
+        homeCoordinate = c
+        UserDefaults.standard.set(c.latitude, forKey: "homeLat")
+        UserDefaults.standard.set(c.longitude, forKey: "homeLon")
+        addEvent(icon: "house.fill", title: "设置了家的位置", detail: placeName)
+    }
+    func setAnniversary(_ date: Date?) {
+        anniversary = date
+        if let date { UserDefaults.standard.set(date, forKey: "anniversary") }
+        else { UserDefaults.standard.removeObject(forKey: "anniversary") }
+    }
+    var homeStatus: String {
+        guard let home = homeCoordinate, let loc = location else { return "未设置家" }
+        let dist = loc.distance(from: CLLocation(latitude: home.latitude, longitude: home.longitude))
+        if dist <= 200 { return "在家" }
+        return dist < 1000 ? "离家 \(Int(dist)) 米" : String(format: "离家 %.1f 公里", dist / 1000)
+    }
+    var anniversaryText: String {
+        guard let a = anniversary else { return "未设置" }
+        let days = Calendar.current.dateComponents([.day],
+            from: Calendar.current.startOfDay(for: a),
+            to: Calendar.current.startOfDay(for: Date())).day ?? 0
+        return "第 \(days + 1) 天"
+    }
+    var visitedPlaces: [String] {
+        var seen: [String] = []
+        for e in events.reversed() where e.title.hasPrefix("到达了") {
+            let p = String(e.title.dropFirst(3))
+            if seen.last != p { seen.append(p) }
+        }
+        return seen
+    }
+
+    // MARK: sensors
     func requestLocation() {
         manager.requestWhenInUseAuthorization()
         manager.startUpdatingLocation()
     }
+    @objc private func batteryChanged() {
+        let wasCharging = charging
+        refreshBattery()
+        if charging && !wasCharging {
+            addEvent(icon: "battery.100.bolt", title: "开始充电",
+                     detail: battery.map { "电量 \($0)%" } ?? "")
+        } else if !charging && wasCharging {
+            addEvent(icon: "battery.75", title: "充电结束",
+                     detail: battery.map { "电量 \($0)%" } ?? "")
+        }
+    }
     func refreshBattery() {
         let level = UIDevice.current.batteryLevel
-        if level >= 0 { battery = Int(level * 100) }
+        battery = level >= 0 ? Int((level * 100).rounded()) : nil
         charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
     }
+    private func startPedometer() {
+        guard CMPedometer.isStepCountingAvailable() else { return }
+        let start = Calendar.current.startOfDay(for: Date())
+        pedometer.queryPedometerData(from: start, to: Date()) { [weak self] data, _ in
+            DispatchQueue.main.async { self?.stepsToday = data?.numberOfSteps.intValue }
+        }
+        pedometer.startPedometerUpdates(from: start) { [weak self] data, _ in
+            DispatchQueue.main.async { self?.stepsToday = data?.numberOfSteps.intValue }
+        }
+    }
+    func steps(on day: Date, completion: @escaping (Int?) -> Void) {
+        guard CMPedometer.isStepCountingAvailable() else { completion(nil); return }
+        let cal = Calendar.current
+        let start = cal.startOfDay(for: day)
+        let end = min(Date(), cal.date(byAdding: .day, value: 1, to: start) ?? Date())
+        pedometer.queryPedometerData(from: start, to: end) { data, _ in
+            DispatchQueue.main.async { completion(data?.numberOfSteps.intValue) }
+        }
+    }
+    private func startActivity() {
+        guard CMMotionActivityManager.isActivityAvailable() else { return }
+        activityManager.startActivityUpdates(to: .main) { [weak self] activity in
+            guard let self, let activity else { return }
+            self.automotive = activity.automotive && activity.confidence != .low
+            self.updateDriving()
+        }
+    }
+    private func updateDriving() {
+        let driving = automotive || sustainedFast
+        if driving != isDriving { isDriving = driving }
+    }
+
     func locationManager(_ m: CLLocationManager, didUpdateLocations locs: [CLLocation]) {
-        location = locs.last
-        if let s = locs.last?.speed, s > 0 { speedKmh = Int(s * 3.6) } else { speedKmh = 0 }
+        guard let loc = locs.last else { return }
+        location = loc
+        speedKmh = loc.speed > 0 ? Int((loc.speed * 3.6).rounded()) : 0
+        // Driving only when speed stays at car level, not a single GPS spike.
+        if speedKmh > 15 {
+            if fastSince == nil { fastSince = Date() }
+            if let since = fastSince, Date().timeIntervalSince(since) >= 5 { sustainedFast = true }
+        } else if speedKmh < 8 {
+            sustainedFast = false
+            fastSince = nil
+        }
+        updateDriving()
+        if lastGeocoded == nil || loc.distance(from: lastGeocoded!) > 200 {
+            lastGeocoded = loc
+            reverseGeocode(loc)
+            fetchWeather(loc)
+        }
     }
     func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
+        authStatus = m.authorizationStatus
         if m.authorizationStatus == .authorizedWhenInUse || m.authorizationStatus == .authorizedAlways {
             m.startUpdatingLocation()
         }
     }
+    private func reverseGeocode(_ loc: CLLocation) {
+        CLGeocoder().reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
+            guard let self, let p = placemarks?.first else { return }
+            let name = [p.subLocality, p.locality].compactMap { $0 }.first ?? p.name ?? "当前位置"
+            DispatchQueue.main.async {
+                self.placeName = name
+                if self.lastPlace != nil && self.lastPlace != name {
+                    self.addEvent(icon: "mappin.and.ellipse", title: "到达了\(name)", detail: "本机定位")
+                }
+                self.lastPlace = name
+            }
+        }
+    }
+    private func fetchWeather(_ loc: CLLocation) {
+        if let last = lastWeatherFetch, Date().timeIntervalSince(last) < 1800 { return }
+        lastWeatherFetch = Date()
+        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.coordinate.latitude)&longitude=\(loc.coordinate.longitude)&current=temperature_2m,weather_code")!
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let current = json["current"] as? [String: Any],
+                  let temp = current["temperature_2m"] as? Double,
+                  let code = current["weather_code"] as? Int else { return }
+            let desc: String
+            switch code {
+            case 0: desc = "晴"
+            case 1, 2: desc = "多云"
+            case 3: desc = "阴"
+            case 45, 48: desc = "雾"
+            case 51...67, 80...82: desc = "雨"
+            case 71...77, 85, 86: desc = "雪"
+            case 95...99: desc = "雷雨"
+            default: desc = "—"
+            }
+            DispatchQueue.main.async { self?.weatherText = "\(desc) \(Int(temp.rounded()))°" }
+        }.resume()
+    }
 }
-
-struct Person: Identifiable {
-    let id = UUID()
-    let name: String
-    let initial: String
-    let color: Color
-    let battery: Int
-    let place: String
-    let stay: String
-    let distance: String
-    let latOffset: Double
-    let lonOffset: Double
-    var pinned = false
-}
-
-let partner = Person(name: "甜酒", initial: "甜", color: pink, battery: 82, place: "公司", stay: "停留 2小时", distance: "1.2 公里", latOffset: 0.008, lonOffset: 0.006, pinned: true)
-let friends = [
-    Person(name: "阿杰", initial: "杰", color: Color(red: 0.2, green: 0.7, blue: 0.5), battery: 64, place: "健身房", stay: "停留 46分钟", distance: "3.8 公里", latOffset: -0.01, lonOffset: 0.014),
-    Person(name: "小林", initial: "林", color: .gray, battery: 41, place: "位置已冻结", stay: "停留不显示", distance: "—", latOffset: 0.012, lonOffset: -0.012)
-]
 
 struct RootView: View {
     @StateObject var device = DeviceState()
     var body: some View {
         TabView {
             MapPage(device: device).tabItem { Label("地图", systemImage: "mappin.and.ellipse") }
-            FeedPage().tabItem { Label("动态", systemImage: "clock") }
-            ReportPage().tabItem { Label("报告", systemImage: "chart.bar") }
+            FeedPage(device: device).tabItem { Label("动态", systemImage: "clock") }
+            ReportPage(device: device).tabItem { Label("报告", systemImage: "chart.bar") }
             ChatListPage().tabItem { Label("聊天", systemImage: "bubble.left.and.bubble.right") }
         }
         .tint(pink)
@@ -97,35 +264,77 @@ struct RootView: View {
     }
 }
 
-// MARK: - Map page (real MapKit map)
+// MARK: - Shared bits
+func infoCard(_ title: String, _ value: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        Text(title).font(.caption).foregroundColor(.secondary)
+        Text(value).font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(12).background(pink.opacity(0.07)).clipShape(RoundedRectangle(cornerRadius: 16))
+}
+
+struct NotBoundView: View {
+    let what: String
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "heart.slash").font(.system(size: 40)).foregroundColor(pink.opacity(0.6))
+            Text("还没绑定对方").font(.headline)
+            Text("绑定后这里看对方的\(what)").font(.subheadline).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 48)
+    }
+}
+
+struct WhoPicker: View {
+    @Binding var who: String
+    var body: some View {
+        Picker("谁的", selection: $who) {
+            Text("我的").tag("我的")
+            Text("对方的").tag("对方的")
+        }.pickerStyle(.segmented)
+    }
+}
+
+struct DateStrip: View {
+    @Binding var selected: Date
+    var days: [Date] {
+        let cal = Calendar.current
+        return (0..<6).reversed().map { cal.date(byAdding: .day, value: -$0, to: cal.startOfDay(for: Date()))! }
+    }
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(days, id: \.self) { d in
+                let isToday = Calendar.current.isDateInToday(d)
+                let isSel = Calendar.current.isDate(d, inSameDayAs: selected)
+                Button(isToday ? "今天" : "\(Calendar.current.component(.day, from: d))") { selected = d }
+                    .font(.subheadline.bold())
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(isSel ? Color(red: 0.75, green: 0.92, blue: 0.45) : Color.gray.opacity(0.1))
+                    .foregroundColor(.primary).clipShape(Capsule())
+            }
+        }
+    }
+}
+
+// MARK: - Map page: own real location only until someone is bound
 struct MapPage: View {
     @ObservedObject var device: DeviceState
-    @State private var camera: MapCameraPosition = .automatic
+    @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var expanded = false
+    @State private var dragOffset: CGFloat = 0
     @State private var visibility = "精准位置"
-    @State private var showShareAlert = false
-    @State private var callMode: String? = nil
-
-    var center: CLLocationCoordinate2D {
-        device.location?.coordinate ?? CLLocationCoordinate2D(latitude: 34.0522, longitude: -118.2437)
-    }
-    func coord(_ p: Person) -> CLLocationCoordinate2D {
-        CLLocationCoordinate2D(latitude: center.latitude + p.latOffset, longitude: center.longitude + p.lonOffset)
-    }
+    @State private var showBindAlert = false
+    @State private var showAnniversaryPicker = false
+    @State private var anniversaryDraft = Date()
 
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottom) {
-                Map(position: $camera) {
-                    UserAnnotation()
-                    Annotation(partner.name, coordinate: coord(partner)) { bubble(partner) }
-                    ForEach(friends) { f in
-                        Annotation(f.name, coordinate: coord(f)) { bubble(f) }
-                    }
-                }
-                .mapStyle(.standard)
-                .ignoresSafeArea(edges: .top)
-
+                Map(position: $camera) { UserAnnotation() }
+                    .mapStyle(.standard)
+                    .mapControls { MapUserLocationButton() }
+                    .ignoresSafeArea(edges: .top)
                 VStack(spacing: 0) {
                     header
                     Spacer()
@@ -133,11 +342,26 @@ struct MapPage: View {
                 }
             }
             .navigationBarHidden(true)
-            .alert("屏幕共享", isPresented: $showShareAlert) {
+            .alert("还没绑定对方", isPresented: $showBindAlert) {
                 Button("好", role: .cancel) {}
-            } message: { Text("已发出请求，等她点同意。每次都要对方同意。") }
-            .sheet(item: Binding(get: { callMode.map { CallItem(mode: $0) } }, set: { callMode = $0?.mode })) { item in
-                CallView(name: partner.name, mode: item.mode)
+            } message: { Text("对方也要装佘，绑定之后才能看对方位置、聊天和通话。现在地图上只有你自己的真实定位。") }
+            .sheet(isPresented: $showAnniversaryPicker) {
+                VStack(spacing: 16) {
+                    Text("纪念日").font(.headline)
+                    DatePicker("在一起的日子", selection: $anniversaryDraft, displayedComponents: .date)
+                        .datePickerStyle(.graphical)
+                    Button("保存") {
+                        device.setAnniversary(anniversaryDraft)
+                        showAnniversaryPicker = false
+                    }.font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
+                        .background(pink).foregroundColor(.white).clipShape(Capsule())
+                    if device.anniversary != nil {
+                        Button("清除", role: .destructive) {
+                            device.setAnniversary(nil)
+                            showAnniversaryPicker = false
+                        }
+                    }
+                }.padding(20).presentationDetents([.medium, .large])
             }
         }
     }
@@ -146,131 +370,134 @@ struct MapPage: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("佘").font(.headline.bold()).foregroundColor(pink)
-                Text("我们相距").font(.subheadline).foregroundColor(.secondary)
-                Text("1.2 公里").font(.system(size: 34, weight: .bold))
-                Text("她在公司 · 停留 2 小时").font(.caption).foregroundColor(.secondary)
+                Text("还没绑定对方").font(.system(size: 26, weight: .bold))
+                Text("我在\(device.placeName)").font(.caption).foregroundColor(.secondary)
             }
             Spacer()
             HStack(spacing: -6) {
                 Image(systemName: "heart.fill").font(.system(size: 44)).foregroundColor(pink)
-                Image(systemName: "heart.fill").font(.system(size: 34)).foregroundColor(Color(red: 0.45, green: 0.85, blue: 0.55))
-                    .offset(y: 12)
+                Image(systemName: "heart.fill").font(.system(size: 34))
+                    .foregroundColor(Color(red: 0.45, green: 0.85, blue: 0.55)).offset(y: 12)
             }
         }
         .padding(16)
         .background(LinearGradient(colors: [mint, Color.white.opacity(0.92)], startPoint: .top, endPoint: .bottom))
         .clipShape(RoundedRectangle(cornerRadius: 24))
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
+        .padding(.horizontal, 12).padding(.top, 8)
         .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
     }
 
-    func bubble(_ p: Person) -> some View {
-        VStack(spacing: 4) {
-            ZStack {
-                Circle().fill(p.color).frame(width: 56, height: 56)
-                    .overlay(Circle().stroke(.white, lineWidth: 3))
-                    .shadow(radius: 6)
-                Text(p.initial).font(.title3.bold()).foregroundColor(.white)
-            }
-            Text("\(p.name) \(p.battery)%")
-                .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.white).clipShape(Capsule()).shadow(radius: 3)
-        }
-    }
+    var batteryText: String { device.battery.map { "\($0)%" } ?? "—" }
+    var stepsText: String { device.stepsToday.map { "\($0) 步" } ?? "暂无" }
 
     var sheet: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Capsule().fill(Color.gray.opacity(0.3)).frame(width: 48, height: 5)
-                .frame(maxWidth: .infinity)
-                .onTapGesture { withAnimation { expanded.toggle() } }
-            HStack(spacing: 12) {
-                avatar(partner, size: 56)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack { Text(partner.name).font(.title3.bold())
-                        Text("情侣 · 已绑定").font(.caption.bold()).foregroundColor(pink)
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(pink.opacity(0.12)).clipShape(Capsule()) }
-                    Text("公司 · 1.2 公里").font(.subheadline).foregroundColor(.secondary)
-                }
-                Spacer()
-                VStack(alignment: .trailing) {
-                    Text("\(partner.battery)%").font(.title2.bold()).foregroundColor(pink)
-                    Text("电量 · 充电中").font(.caption).foregroundColor(.secondary)
+            // Drag handle: pull up to expand, pull down to collapse, tap toggles.
+            VStack(spacing: 10) {
+                Capsule().fill(Color.gray.opacity(0.35)).frame(width: 48, height: 5)
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle().fill(pink.opacity(0.85)).frame(width: 56, height: 56)
+                        Image(systemName: "person.fill").font(.title3).foregroundColor(.white)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("我").font(.title3.bold())
+                            Text("还没绑定对方").font(.caption.bold()).foregroundColor(pink)
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(pink.opacity(0.12)).clipShape(Capsule())
+                        }
+                        Text(device.placeName).font(.subheadline).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing) {
+                        Text(batteryText).font(.title2.bold()).foregroundColor(pink)
+                        Text(device.charging ? "我的电量 · 充电中" : "我的电量")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
                 }
             }
-            HStack(spacing: 10) {
-                infoCard("网络", "WiFi")
-                infoCard("她那边天气", "晴 24°")
-                infoCard("车速", "\(device.speedKmh) km/h")
-            }
-            if expanded {
-                ScrollView {
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { dragOffset = $0.translation.height }
+                    .onEnded { v in
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            if v.translation.height < -40 { expanded = true }
+                            else if v.translation.height > 40 { expanded = false }
+                            dragOffset = 0
+                        }
+                    }
+            )
+            .onTapGesture { withAnimation { expanded.toggle() } }
+
+            if !expanded {
+                HStack(spacing: 10) {
+                    infoCard("我的网络", device.network)
+                    infoCard("我这边天气", device.weatherText ?? "暂无")
+                    infoCard("我的步数", stepsText)
+                    if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
+                }
+            } else {
+                ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                            infoCard("开手机时间", "今天 09:12")
-                            infoCard("纪念日", "第 128 天")
-                            infoCard("步数", "\(device.steps) 步")
-                            infoCard("睡眠", "7 小时 20 分")
-                            infoCard("到家离家", "08:40 离家")
-                            infoCard("一起听歌", "《我很快乐》")
-                            infoCard("我的电量", "\(device.battery)%\(device.charging ? " 充电中" : "")")
+                            infoCard("我的电量", batteryText + (device.charging ? " · 充电中" : ""))
                             infoCard("我的网络", device.network)
+                            infoCard("我的步数", stepsText)
+                            infoCard("我这边天气", device.weatherText ?? "暂无")
+                            if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
+                            infoCard("本次打开佘", device.openedAt.formatted(date: .omitted, time: .shortened))
+                            infoCard("睡眠", "暂无")
+                            infoCard("到家离家", device.homeStatus)
                         }
-                        Text("去过哪 · 轨迹").font(.headline)
-                        Text("家 → 公司 → 奶茶店 → 公司").foregroundColor(.secondary)
                         HStack(spacing: 10) {
-                            bigButton("语音通话", "phone.fill") { callMode = "语音" }
-                            bigButton("视频通话", "video.fill") { callMode = "视频" }
+                            smallButton("把这里设为家", "house.fill") { device.setHomeHere() }
+                            smallButton("纪念日 \(device.anniversaryText)", "heart.fill") {
+                                anniversaryDraft = device.anniversary ?? Date()
+                                showAnniversaryPicker = true
+                            }
                         }
-                        bigButton("屏幕共享", "rectangle.on.rectangle") { showShareAlert = true }
+                        Text("我去过哪").font(.headline)
+                        Text(device.visitedPlaces.isEmpty ? "暂无记录" : device.visitedPlaces.joined(separator: " → "))
+                            .foregroundColor(.secondary)
+
+                        Divider()
+                        Text("对方").font(.headline)
+                        NotBoundView(what: "位置和状态")
+                        HStack(spacing: 10) {
+                            bigButton("绑定对方", "heart.fill") { showBindAlert = true }
+                        }
+                        HStack(spacing: 10) {
+                            bigButton("语音通话", "phone.fill") { showBindAlert = true }
+                            bigButton("视频通话", "video.fill") { showBindAlert = true }
+                        }
+                        bigButton("屏幕共享", "rectangle.on.rectangle") { showBindAlert = true }
+                        bigButton("一起听歌", "music.note") { showBindAlert = true }
 
                         Divider()
                         Text("好友").font(.headline)
-                        ForEach(friends) { f in
-                            HStack(spacing: 12) {
-                                avatar(f, size: 48)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(f.name).font(.headline)
-                                    Text("\(f.place) · \(f.stay) · \(f.distance)").font(.caption).foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Text("\(f.battery)%").font(.headline)
-                            }
-                        }
+                        Text("暂无好友").foregroundColor(.secondary)
                         Text("我的位置对好友").font(.subheadline.bold())
                         Picker("隐身", selection: $visibility) {
                             Text("精准位置").tag("精准位置")
                             Text("模糊位置").tag("模糊位置")
                             Text("冻结位置").tag("冻结位置")
                         }.pickerStyle(.segmented)
-                        bigButton("＋ 加好友", "person.badge.plus") {}
+                        bigButton("加好友", "person.badge.plus") { showBindAlert = true }
                     }
+                    .padding(.bottom, 8)
                 }
-                .frame(maxHeight: 380)
+                .frame(maxHeight: 520)
             }
         }
         .padding(18)
         .background(.white)
         .clipShape(RoundedRectangle(cornerRadius: 28))
         .shadow(color: .black.opacity(0.1), radius: 16, y: -4)
-        .onTapGesture { if !expanded { withAnimation { expanded = true } } }
+        .offset(y: max(-60, min(60, dragOffset)) * 0.4)
     }
 
-    func avatar(_ p: Person, size: CGFloat) -> some View {
-        ZStack {
-            Circle().fill(p.color.opacity(0.85)).frame(width: size, height: size)
-            Text(p.initial).font(.title3.bold()).foregroundColor(.white)
-        }
-    }
-    func infoCard(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption).foregroundColor(.secondary)
-            Text(value).font(.subheadline.bold()).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12).background(pink.opacity(0.07)).clipShape(RoundedRectangle(cornerRadius: 16))
-    }
     func bigButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon).font(.headline)
@@ -278,133 +505,112 @@ struct MapPage: View {
                 .background(pink).foregroundColor(.white).clipShape(Capsule())
         }
     }
-}
-
-struct CallItem: Identifiable { let mode: String; var id: String { mode } }
-
-struct CallView: View {
-    let name: String
-    let mode: String
-    @Environment(\.dismiss) var dismiss
-    var body: some View {
-        ZStack {
-            LinearGradient(colors: [mint, Color(red: 1, green: 0.92, blue: 0.95)], startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-            VStack(spacing: 18) {
-                Spacer()
-                ZStack {
-                    Circle().fill(pink.opacity(0.85)).frame(width: 120, height: 120)
-                    Text(String(name.prefix(1))).font(.system(size: 48, weight: .bold)).foregroundColor(.white)
-                }
-                Text(name).font(.title.bold())
-                Text(mode == "视频" ? "视频通话呼叫中…" : "语音通话呼叫中…").foregroundColor(.secondary)
-                Spacer()
-                Button { dismiss() } label: {
-                    Image(systemName: "phone.down.fill").font(.title2)
-                        .frame(width: 72, height: 72).background(.red).foregroundColor(.white).clipShape(Circle())
-                }
-                Spacer().frame(height: 40)
-            }
+    func smallButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon).font(.subheadline.bold())
+                .frame(maxWidth: .infinity).padding(.vertical, 12)
+                .background(pink.opacity(0.12)).foregroundColor(pink).clipShape(Capsule())
         }
     }
 }
 
-// MARK: - Date strip + feed + report
-struct DateStrip: View {
-    @Binding var selected: String
-    let days = ["13", "14", "15", "16", "17", "今天"]
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(days, id: \.self) { d in
-                Button(d) { selected = d }
-                    .font(.subheadline.bold())
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(selected == d ? Color(red: 0.75, green: 0.92, blue: 0.45) : Color.gray.opacity(0.1))
-                    .foregroundColor(.primary).clipShape(Capsule())
-            }
-        }
-    }
-}
-
+// MARK: - Feed: mine (real own events) / partner (not bound)
 struct FeedPage: View {
-    @State private var day = "今天"
-    var items: [(String, String, String, String)] {
-        day == "今天" ? [
-            ("lock.open.fill", "解锁了手机", "在公司", "14:52"),
-            ("battery.100.bolt", "开始充电", "电量 82%", "14:30"),
-            ("mappin.and.ellipse", "到达了公司", "停留 2 小时", "09:05"),
-            ("house.fill", "离开了家", "到家离家提醒", "08:40"),
-            ("moon.fill", "昨晚睡了", "睡眠 7 小时 20 分", "07:10")
-        ] : [
-            ("lock.open.fill", "解锁了手机", "在家", "21:14"),
-            ("house.fill", "回到了家", "到家提醒", "20:02"),
-            ("battery.25", "电量低", "电量 18%", "18:44")
-        ]
+    @ObservedObject var device: DeviceState
+    @State private var who = "我的"
+    @State private var day = Calendar.current.startOfDay(for: Date())
+    var dayEvents: [OwnEvent] {
+        device.events.filter { Calendar.current.isDate($0.date, inSameDayAs: day) }
     }
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    DateStrip(selected: $day)
-                    ForEach(items, id: \.3) { it in
-                        HStack(spacing: 14) {
-                            Image(systemName: it.0).font(.title3).foregroundColor(pink)
-                                .frame(width: 52, height: 52).background(pink.opacity(0.1))
-                                .clipShape(RoundedRectangle(cornerRadius: 16))
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(it.1).font(.headline)
-                                Text(it.2).font(.caption).foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Text(it.3).font(.caption).foregroundColor(.secondary)
+                    WhoPicker(who: $who)
+                    if who == "对方的" {
+                        NotBoundView(what: "动态")
+                    } else {
+                        DateStrip(selected: $day)
+                        if dayEvents.isEmpty {
+                            Text("这天暂无记录").foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity).padding(.vertical, 40)
                         }
-                        .padding(14).background(.white).clipShape(RoundedRectangle(cornerRadius: 20))
+                        ForEach(dayEvents) { e in
+                            HStack(spacing: 14) {
+                                Image(systemName: e.icon).font(.title3).foregroundColor(pink)
+                                    .frame(width: 52, height: 52).background(pink.opacity(0.1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(e.title).font(.headline)
+                                    if !e.detail.isEmpty {
+                                        Text(e.detail).font(.caption).foregroundColor(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Text(e.date.formatted(date: .omitted, time: .shortened))
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                            .padding(14).background(.white).clipShape(RoundedRectangle(cornerRadius: 20))
+                        }
                     }
                 }.padding(16)
             }
-            .background(Color(red: 0.99, green: 0.96, blue: 0.97))
+            .background(pageBg)
             .navigationTitle("动态")
         }
     }
 }
 
+// MARK: - Report: mine (real readings) / partner (not bound)
 struct ReportPage: View {
-    @State private var day = "今天"
+    @ObservedObject var device: DeviceState
+    @State private var who = "我的"
+    @State private var day = Calendar.current.startOfDay(for: Date())
+    @State private var daySteps: Int? = nil
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    DateStrip(selected: $day)
-                    card("屏幕时长", day == "今天" ? "5 小时 36 分" : "4 小时 12 分", 0.62)
-                    card("解锁次数", day == "今天" ? "48 次" : "39 次", 0.48)
-                    Text("锁屏 / 解锁").font(.headline)
-                    row("14:52 解锁", "当前正在使用手机")
-                    row("14:20 锁屏", "用了 32 分钟")
-                    row("13:48 解锁", "在公司")
-                    Text("敏感记录").font(.headline)
-                    row("关定位", "今天 0 次")
-                    Text("桌面小组件").font(.headline)
-                    HStack(spacing: 14) {
-                        ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 64, height: 64)
-                            Text("甜").font(.title2.bold()).foregroundColor(.white) }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("甜酒 · 1.2 公里").font(.headline)
-                            Text("电量 82% · 公司 · 晴 24°").font(.caption).foregroundColor(.secondary)
+                    WhoPicker(who: $who)
+                    if who == "对方的" {
+                        NotBoundView(what: "报告")
+                    } else {
+                        DateStrip(selected: $day)
+                        card("我的步数", daySteps.map { "\($0) 步" } ?? "暂无")
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                            infoCard("我的电量", (device.battery.map { "\($0)%" } ?? "—") + (device.charging ? " · 充电中" : ""))
+                            infoCard("我的网络", device.network)
+                            infoCard("我这边天气", device.weatherText ?? "暂无")
+                            infoCard("我在哪", device.placeName)
+                            infoCard("屏幕时长", "暂无")
+                            infoCard("解锁次数", "暂无")
+                            infoCard("睡眠", "暂无")
+                            infoCard("到家离家", device.homeStatus)
                         }
+                        Text("敏感记录").font(.headline)
+                        row("定位权限", authText)
+                        row("关定位", device.authStatus == .denied || device.authStatus == .restricted ? "已关闭" : "未关闭")
                     }
-                    .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(red: 1, green: 0.9, blue: 0.93)).clipShape(RoundedRectangle(cornerRadius: 24))
                 }.padding(16)
             }
-            .background(Color(red: 0.99, green: 0.96, blue: 0.97))
+            .background(pageBg)
             .navigationTitle("手机报告")
+            .onAppear { loadSteps() }
+            .onChange(of: day) { loadSteps() }
         }
     }
-    func card(_ t: String, _ v: String, _ p: Double) -> some View {
+    var authText: String {
+        switch device.authStatus {
+        case .authorizedWhenInUse, .authorizedAlways: return "已开启"
+        case .denied, .restricted: return "已关闭"
+        default: return "未开启"
+        }
+    }
+    func loadSteps() { device.steps(on: day) { daySteps = $0 } }
+    func card(_ t: String, _ v: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(t).font(.caption).foregroundColor(.secondary)
             Text(v).font(.system(size: 32, weight: .bold)).foregroundColor(pink)
-            ProgressView(value: p).tint(pink)
         }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
             .background(.white).clipShape(RoundedRectangle(cornerRadius: 24))
     }
@@ -414,100 +620,50 @@ struct ReportPage: View {
     }
 }
 
-// MARK: - Chat list (couple pinned) + chat
+// MARK: - Chat: couple pinned (not bound yet), friends empty
 struct ChatListPage: View {
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    NavigationLink { ChatView(person: partner) } label: { chatRow(partner, "你到哪啦", "14:52", pinned: true) }
+                    NavigationLink { BindPage() } label: {
+                        HStack(spacing: 12) {
+                            ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 52, height: 52)
+                                Image(systemName: "heart.fill").foregroundColor(.white) }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text("情侣").font(.headline)
+                                    Text("置顶").font(.caption2.bold()).foregroundColor(pink)
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(pink.opacity(0.12)).clipShape(Capsule())
+                                }
+                                Text("还没绑定对方，点这里绑定").font(.caption).foregroundColor(.secondary)
+                            }
+                        }.padding(.vertical, 4)
+                    }
                 } header: { Text("置顶") }
                 Section {
-                    ForEach(friends) { f in
-                        NavigationLink { ChatView(person: f) } label: { chatRow(f, "在吗", "13:20", pinned: false) }
-                    }
+                    Text("暂无好友").foregroundColor(.secondary)
                 } header: { Text("好友") }
             }
             .navigationTitle("聊天")
         }
     }
-    func chatRow(_ p: Person, _ last: String, _ time: String, pinned: Bool) -> some View {
-        HStack(spacing: 12) {
-            ZStack { Circle().fill(p.color.opacity(0.85)).frame(width: 52, height: 52)
-                Text(p.initial).font(.headline).foregroundColor(.white) }
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(p.name).font(.headline)
-                    if pinned {
-                        Text("情侣").font(.caption2.bold()).foregroundColor(pink)
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(pink.opacity(0.12)).clipShape(Capsule())
-                    }
-                }
-                Text(last).font(.caption).foregroundColor(.secondary)
-            }
-            Spacer()
-            Text(time).font(.caption).foregroundColor(.secondary)
-        }.padding(.vertical, 4)
-    }
 }
 
-struct Msg: Identifiable { let id = UUID(); let text: String; let mine: Bool }
-
-struct ChatView: View {
-    let person: Person
-    @State private var msgs = [Msg(text: "你到哪啦", mine: false), Msg(text: "快到了", mine: true)]
-    @State private var input = ""
-    @State private var callMode: String? = nil
+struct BindPage: View {
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Button { callMode = "语音" } label: { Label("语音通话", systemImage: "phone.fill") }
-                    .buttonStyle(.borderedProminent).tint(pink).clipShape(Capsule())
-                Button { callMode = "视频" } label: { Label("视频通话", systemImage: "video.fill") }
-                    .buttonStyle(.bordered).tint(pink).clipShape(Capsule())
-                Spacer()
-            }.padding(.horizontal, 16).padding(.vertical, 10)
-            ScrollView {
-                VStack(spacing: 10) {
-                    ForEach(msgs) { m in
-                        HStack {
-                            if m.mine { Spacer() }
-                            Text(m.text)
-                                .padding(.horizontal, 16).padding(.vertical, 11)
-                                .background(m.mine ? pink : Color.white)
-                                .foregroundColor(m.mine ? .white : .primary)
-                                .clipShape(RoundedRectangle(cornerRadius: 20))
-                            if !m.mine { Spacer() }
-                        }
-                    }
-                }.padding(16)
-            }
-            HStack(spacing: 8) {
-                Button { send("❤️") } label: { Image(systemName: "heart.fill").foregroundColor(pink).font(.title3) }
-                TextField("发消息…", text: $input)
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                    .background(Color.gray.opacity(0.1)).clipShape(Capsule())
-                    .onSubmit { sendInput() }
-                Button("发送") { sendInput() }
-                    .font(.headline).padding(.horizontal, 18).padding(.vertical, 12)
-                    .background(pink).foregroundColor(.white).clipShape(Capsule())
-            }.padding(12)
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "heart.fill").font(.system(size: 56)).foregroundColor(pink)
+            Text("还没绑定对方").font(.title2.bold())
+            Text("对方也要装佘。绑定之后，情侣聊天会置顶在这里，还能看对方位置、电量，语音和视频通话。")
+                .multilineTextAlignment(.center).foregroundColor(.secondary)
+            Spacer()
         }
-        .background(Color(red: 1, green: 0.96, blue: 0.97))
-        .navigationTitle(person.name)
+        .padding(24)
+        .background(pageBg)
+        .navigationTitle("绑定对方")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: Binding(get: { callMode.map { CallItem(mode: $0) } }, set: { callMode = $0?.mode })) { item in
-            CallView(name: person.name, mode: item.mode)
-        }
-    }
-    func sendInput() {
-        let t = input.trimmingCharacters(in: .whitespaces)
-        guard !t.isEmpty else { return }
-        input = ""; send(t)
-    }
-    func send(_ t: String) {
-        msgs.append(Msg(text: t, mine: true))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { msgs.append(Msg(text: "好呀", mine: false)) }
     }
 }
