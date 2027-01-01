@@ -1177,6 +1177,8 @@ struct MapPage: View {
                                      Color(red: 0.45, green: 0.85, blue: 0.55))
                     }
                     ECGLine().frame(width: 110, height: 24)
+                    Text(device.partnerDistanceText ?? "距离暂无")
+                        .font(.caption.bold()).foregroundColor(pink)
                 }
             } else {
                 // Unbound: only my avatar, no fake partner.
