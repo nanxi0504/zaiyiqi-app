@@ -4,6 +4,7 @@ import CoreLocation
 import CoreMotion
 import Network
 import HealthKit
+import ActivityKit
 import UIKit
 
 let pink = Color(red: 1.0, green: 0.36, blue: 0.54)
@@ -24,6 +25,12 @@ struct OwnEvent: Identifiable, Codable {
     var detail: String
 }
 
+struct TrackPoint: Codable {
+    var lat: Double
+    var lon: Double
+    var date: Date
+}
+
 final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var location: CLLocation?
     @Published var placeName: String = "定位中"
@@ -37,6 +44,13 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var weatherText: String? = nil   // real weather at own location (Open-Meteo)
     @Published var sleepText: String? = nil     // real HealthKit sleep, nil = no data / not authorized
     @Published var unlockCounts: [String: Int] = [:]  // counted on this phone only, while app is alive
+    @Published var accuracyMeters: Int? = nil   // real GPS accuracy, shown honestly
+    @Published var lastLocationAt: Date? = nil
+    @Published var preciseLocation = true
+    @Published var trackPoints: [TrackPoint] = []
+    @Published var myStatus: String = "无"
+    @Published var nearbyAlertOn = false
+    @Published var etaOn = false
     @Published var events: [OwnEvent] = []
     @Published var homeCoordinate: CLLocationCoordinate2D? = nil
     @Published var anniversary: Date? = nil
@@ -57,7 +71,10 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     override init() {
         super.init()
         manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        manager.distanceFilter = kCLDistanceFilterNone
+        manager.activityType = .otherNavigation
+        preciseLocation = manager.accuracyAuthorization == .fullAccuracy
         authStatus = manager.authorizationStatus
         UIDevice.current.isBatteryMonitoringEnabled = true
         refreshBattery()
@@ -96,6 +113,13 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         if let t = d.object(forKey: "anniversary") as? Date { anniversary = t }
         unlockCounts = d.dictionary(forKey: "unlockCounts") as? [String: Int] ?? [:]
+        myStatus = d.string(forKey: "myStatus") ?? "无"
+        nearbyAlertOn = d.bool(forKey: "nearbyAlertOn")
+        etaOn = d.bool(forKey: "etaOn")
+        if let data = d.data(forKey: "trackPoints"),
+           let decoded = try? JSONDecoder().decode([TrackPoint].self, from: data) {
+            trackPoints = decoded.filter { $0.date > Date().addingTimeInterval(-7 * 86400) }
+        }
         if d.object(forKey: "unlockRecordStart") == nil {
             d.set(Date(), forKey: "unlockRecordStart")
         }
@@ -191,6 +215,62 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         healthStore.execute(query)
     }
 
+    var displayStatus: String { isDriving ? "开车中" : myStatus }
+    func setStatus(_ status: String) {
+        myStatus = status
+        UserDefaults.standard.set(status, forKey: "myStatus")
+        syncWidgetData()
+    }
+    func setNearbyAlert(_ on: Bool) {
+        nearbyAlertOn = on
+        UserDefaults.standard.set(on, forKey: "nearbyAlertOn")
+    }
+    func setEta(_ on: Bool) {
+        etaOn = on
+        UserDefaults.standard.set(on, forKey: "etaOn")
+    }
+    var lastOnlineText: String {
+        guard let t = lastLocationAt else { return "暂无" }
+        return "\(placeName) · \(timeText(t))"
+    }
+    var todayTrack: [TrackPoint] {
+        trackPoints.filter { Calendar.current.isDateInToday($0.date) }
+    }
+    var todayTrackDistanceText: String {
+        let pts = todayTrack
+        guard pts.count > 1 else { return "暂无" }
+        var meters: Double = 0
+        for i in 1..<pts.count {
+            meters += CLLocation(latitude: pts[i].lat, longitude: pts[i].lon)
+                .distance(from: CLLocation(latitude: pts[i-1].lat, longitude: pts[i-1].lon))
+        }
+        return meters < 1000 ? "\(Int(meters)) 米" : String(format: "%.1f 公里", meters / 1000)
+    }
+    var emergencyText: String {
+        guard let loc = location else { return "我需要帮助，但佘还没定位到我的位置" }
+        let lat = loc.coordinate.latitude, lon = loc.coordinate.longitude
+        return "我需要帮助，我在\(placeName)。位置：https://maps.apple.com/?ll=\(lat),\(lon)"
+    }
+    func syncWidgetData() {
+        let d = UserDefaults(suiteName: "group.com.nanxi.zaiyiqi")
+        d?.set(placeName, forKey: "widgetPlace")
+        d?.set(battery ?? -1, forKey: "widgetBattery")
+        d?.set(displayStatus, forKey: "widgetStatus")
+        d?.set(Date(), forKey: "widgetUpdatedAt")
+    }
+    private func recordTrack(_ loc: CLLocation) {
+        if let last = trackPoints.last {
+            let moved = loc.distance(from: CLLocation(latitude: last.lat, longitude: last.lon))
+            if moved < 20 && Date().timeIntervalSince(last.date) < 60 { return }
+        }
+        trackPoints.append(TrackPoint(lat: loc.coordinate.latitude,
+                                      lon: loc.coordinate.longitude, date: Date()))
+        trackPoints = trackPoints.filter { $0.date > Date().addingTimeInterval(-7 * 86400) }
+        if let data = try? JSONEncoder().encode(trackPoints) {
+            UserDefaults.standard.set(data, forKey: "trackPoints")
+        }
+    }
+
     var visitedPlaces: [String] {
         var seen: [String] = []
         for e in events.reversed() where e.title.hasPrefix("到达了") {
@@ -256,6 +336,11 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     func locationManager(_ m: CLLocationManager, didUpdateLocations locs: [CLLocation]) {
         guard let loc = locs.last else { return }
         location = loc
+        accuracyMeters = loc.horizontalAccuracy >= 0 ? Int(loc.horizontalAccuracy.rounded()) : nil
+        lastLocationAt = loc.timestamp
+        preciseLocation = m.accuracyAuthorization == .fullAccuracy
+        recordTrack(loc)
+        syncWidgetData()
         speedKmh = loc.speed > 0 ? Int((loc.speed * 3.6).rounded()) : 0
         // Driving only when speed stays at car level, not a single GPS spike.
         if speedKmh > 15 {
@@ -400,6 +485,8 @@ struct MapPage: View {
     @State private var showAnniversaryPicker = false
     @State private var anniversaryDraft = Date()
     @State private var centeredOnce = false
+    @State private var showTrack = false
+    @State private var liveActivityOn = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -448,7 +535,7 @@ struct MapPage: View {
                 VStack(spacing: 0) {
                     header
                     if device.authStatus == .denied || device.authStatus == .restricted
-                        || device.authStatus == .notDetermined {
+                        || device.authStatus == .notDetermined || !device.preciseLocation {
                         permissionBanner
                     }
                     Spacer()
@@ -489,6 +576,30 @@ struct MapPage: View {
                     }
                 }.padding(20).presentationDetents([.medium, .large])
             }
+            .sheet(isPresented: $showTrack) { TrackPage(device: device) }
+        }
+    }
+
+    func toggleLiveActivity() {
+        if liveActivityOn {
+            liveActivityOn = false
+            Task {
+                for activity in Activity<SheActivityAttributes>.activities {
+                    await activity.end(nil, dismissalPolicy: .immediate)
+                }
+            }
+        } else {
+            let state = SheActivityAttributes.ContentState(
+                place: device.placeName,
+                battery: device.battery ?? -1,
+                status: device.displayStatus)
+            do {
+                _ = try Activity.request(attributes: SheActivityAttributes(),
+                                         content: ActivityContent(state: state, staleDate: nil))
+                liveActivityOn = true
+            } catch {
+                liveActivityOn = false
+            }
         }
     }
 
@@ -503,7 +614,9 @@ struct MapPage: View {
                 Image(systemName: "location.slash.fill")
                 Text(device.authStatus == .notDetermined
                      ? "定位还没开启，点这里开启才能看到自己"
-                     : "定位权限没开，点这里去设置开启")
+                     : (!device.preciseLocation
+                        ? "精确位置没开，位置会不准，点这里去设置开启"
+                        : "定位权限没开，点这里去设置开启"))
                     .font(.subheadline.bold())
                 Spacer()
                 Image(systemName: "chevron.right")
@@ -520,6 +633,7 @@ struct MapPage: View {
                 Text("佘").font(.headline.bold()).foregroundColor(pink)
                 Text("还没绑定对方").font(.system(size: 26, weight: .bold))
                 Text("我在\(device.placeName)").font(.caption).foregroundColor(.secondary)
+                Text(accuracyLine).font(.caption2).foregroundColor(.secondary)
             }
             Spacer()
             HStack(spacing: -6) {
@@ -535,6 +649,13 @@ struct MapPage: View {
         .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
     }
 
+    var accuracyLine: String {
+        var parts: [String] = []
+        if let a = device.accuracyMeters { parts.append("定位精度 ±\(a) 米") }
+        if let t = device.lastLocationAt { parts.append("\(timeText(t)) 更新") }
+        if device.displayStatus != "无" { parts.append(device.displayStatus) }
+        return parts.isEmpty ? "定位中" : parts.joined(separator: " · ")
+    }
     var batteryText: String { device.battery.map { "\($0)%" } ?? "—" }
     var stepsText: String { device.stepsToday.map { "\($0) 步" } ?? "暂无" }
 
@@ -610,8 +731,43 @@ struct MapPage: View {
                         Text(device.visitedPlaces.isEmpty ? "暂无记录" : device.visitedPlaces.joined(separator: " → "))
                             .foregroundColor(.secondary)
 
+                        Text("我的状态牌").font(.headline)
+                        Picker("状态", selection: Binding(
+                            get: { device.myStatus },
+                            set: { device.setStatus($0) })) {
+                            Text("无").tag("无")
+                            Text("忙碌").tag("忙碌")
+                            Text("睡觉").tag("睡觉")
+                            Text("开车中").tag("开车中")
+                        }.pickerStyle(.segmented)
+                        if device.isDriving {
+                            Text("正在开车，状态自动显示开车中").font(.caption).foregroundColor(.secondary)
+                        }
+                        HStack(spacing: 10) {
+                            smallButton("今日轨迹", "map.fill") { showTrack = true }
+                            ShareLink(item: device.emergencyText) {
+                                Label("紧急求助", systemImage: "sos.circle.fill")
+                                    .font(.subheadline.bold())
+                                    .frame(maxWidth: .infinity).padding(.vertical, 12)
+                                    .background(Color.red.opacity(0.12)).foregroundColor(.red)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        infoCard("我最后在线", device.lastOnlineText)
+                        smallButton(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动",
+                                    "lock.rectangle.stack") { toggleLiveActivity() }
+                        Text("桌面小组件：长按桌面添加「佘」小组件，看自己位置和电量")
+                            .font(.caption).foregroundColor(.secondary)
+
                         Divider()
                         Text("对方").font(.headline)
+                        Toggle("附近提醒（相距小于 500 米）", isOn: Binding(
+                            get: { device.nearbyAlertOn },
+                            set: { device.setNearbyAlert($0) }))
+                        Toggle("预计到达", isOn: Binding(
+                            get: { device.etaOn },
+                            set: { device.setEta($0) }))
+                        infoCard("对方最后在线", "还没绑定对方")
                         NotBoundView(what: "位置和状态")
                       }
                       Group {
@@ -821,5 +977,52 @@ struct BindPage: View {
         .background(pageBg)
         .navigationTitle("绑定对方")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+
+// MARK: - Live Activity attributes (shared shape with widget extension)
+struct SheActivityAttributes: ActivityAttributes {
+    struct ContentState: Codable, Hashable {
+        var place: String
+        var battery: Int
+        var status: String
+    }
+}
+
+// MARK: - Today's track from own recorded locations
+struct TrackPage: View {
+    @ObservedObject var device: DeviceState
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                if device.todayTrack.count > 1 {
+                    Map {
+                        MapPolyline(coordinates: device.todayTrack.map {
+                            CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon)
+                        }).stroke(pink, lineWidth: 4)
+                        if let last = device.todayTrack.last {
+                            Annotation("我", coordinate: CLLocationCoordinate2D(latitude: last.lat, longitude: last.lon)) {
+                                Circle().fill(pink).frame(width: 16, height: 16)
+                                    .overlay(Circle().stroke(.white, lineWidth: 3))
+                            }
+                        }
+                    }
+                    .frame(height: 360).clipShape(RoundedRectangle(cornerRadius: 24))
+                } else {
+                    Text("今天轨迹还太少，带着手机走一走就有路线了")
+                        .foregroundColor(.secondary).frame(maxWidth: .infinity).padding(.vertical, 40)
+                }
+                infoCard("今日路程（本机记录）", device.todayTrackDistanceText)
+                Text("今天去过哪").font(.headline)
+                Text(device.visitedPlaces.isEmpty ? "暂无记录" : device.visitedPlaces.joined(separator: " → "))
+                    .foregroundColor(.secondary)
+                Spacer()
+            }
+            .padding(16)
+            .background(pageBg)
+            .navigationTitle("今日轨迹")
+            .navigationBarTitleDisplayMode(.inline)
+        }
     }
 }
