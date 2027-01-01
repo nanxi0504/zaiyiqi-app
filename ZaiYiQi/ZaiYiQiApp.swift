@@ -641,14 +641,14 @@ struct MeResponse: Codable {
     var groups: [GroupInfo]?
 }
 struct AuthResponse: Codable { var token: String; var id: Int; var name: String; var code: String }
-struct ChatMessage: Codable, Identifiable { var id: Int; var fromId: Int; var toId: Int; var text: String; var at: Double }
+struct ChatMessage: Codable, Identifiable { var id: Int; var fromId: Int; var toId: Int; var text: String; var at: Double; var kind: String?; var seconds: Int?; var audio: String? }
 struct MessagesResponse: Codable { var messages: [ChatMessage] }
 struct PartnerEventDTO: Codable { var icon: String; var title: String; var detail: String; var at: Double }
 struct PartnerEventsResponse: Codable { var events: [PartnerEventDTO] }
 struct OkResponse: Codable { var ok: Bool?; var status: String?; var id: Int? }
 struct GroupMember: Codable, Identifiable { var id: Int; var name: String }
 struct GroupInfo: Codable, Identifiable { var id: Int; var name: String; var members: [GroupMember] }
-struct GroupMessage: Codable, Identifiable { var id: Int; var fromId: Int; var fromName: String; var text: String; var at: Double }
+struct GroupMessage: Codable, Identifiable { var id: Int; var fromId: Int; var fromName: String; var text: String; var at: Double; var kind: String?; var seconds: Int?; var audio: String? }
 struct GroupMessagesResponse: Codable { var messages: [GroupMessage] }
 struct ApiErrorDTO: Codable { var error: String? }
 
@@ -818,6 +818,16 @@ extension DeviceState {
     func fetchGroupMessages(groupId: Int) async -> [GroupMessage] {
         let r: GroupMessagesResponse? = try? await api("/api/groups/messages?groupId=\(groupId)")
         return r?.messages ?? []
+    }
+    func sendVoice(toId: Int, audioBase64: String, seconds: Int) async -> Bool {
+        let r: OkResponse? = try? await api("/api/messages", method: "POST",
+            body: ["toId": toId, "kind": "voice", "audio": audioBase64, "seconds": seconds])
+        return r != nil
+    }
+    func sendGroupVoice(groupId: Int, audioBase64: String, seconds: Int) async -> Bool {
+        let r: OkResponse? = try? await api("/api/groups/messages", method: "POST",
+            body: ["groupId": groupId, "kind": "voice", "audio": audioBase64, "seconds": seconds])
+        return r != nil
     }
     func sendGroupMessage(groupId: Int, text: String) async -> Bool {
         let r: OkResponse? = try? await api("/api/groups/messages", method: "POST",
@@ -1490,6 +1500,115 @@ struct ReportPage: View {
     }
 }
 
+
+// MARK: - WeChat-style hold-to-talk voice inside chat
+final class ChatVoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    @Published var recording = false
+    @Published var seconds = 0
+    @Published var playingId: Int? = nil
+    private var recorder: AVAudioRecorder?
+    private var player: AVAudioPlayer?
+    private var timer: Timer?
+    private var fileURL: URL?
+
+    func start() {
+        AVAudioApplication.requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self = self, granted else { return }
+                let session = AVAudioSession.sharedInstance()
+                try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+                try? session.setActive(true)
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("chat-voice-\(Int(Date().timeIntervalSince1970)).m4a")
+                self.fileURL = url
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 22050,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
+                ]
+                self.recorder = try? AVAudioRecorder(url: url, settings: settings)
+                if self.recorder?.record() == true {
+                    self.recording = true
+                    self.seconds = 0
+                    self.timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                        self?.seconds += 1
+                    }
+                }
+            }
+        }
+    }
+    func stop() -> (base64: String, seconds: Int)? {
+        recorder?.stop(); recorder = nil
+        timer?.invalidate(); timer = nil
+        let wasRecording = recording
+        recording = false
+        guard wasRecording, seconds >= 1, let url = fileURL,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return (data.base64EncodedString(), seconds)
+    }
+    func cancel() {
+        recorder?.stop(); recorder = nil
+        timer?.invalidate(); timer = nil
+        recording = false
+    }
+    func play(id: Int, base64: String?) {
+        if playingId == id { player?.stop(); playingId = nil; return }
+        guard let base64 = base64, let data = Data(base64Encoded: base64) else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
+        player = try? AVAudioPlayer(data: data)
+        player?.delegate = self
+        if player?.play() == true { playingId = id }
+    }
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async { self.playingId = nil }
+    }
+}
+
+struct VoiceBubble: View {
+    let seconds: Int
+    let mine: Bool
+    let playing: Bool
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: playing ? "stop.fill" : "speaker.wave.2.fill")
+            Text("\(max(seconds, 1))\"").font(.headline)
+            Capsule().fill(mine ? Color.white.opacity(0.6) : pink.opacity(0.5))
+                .frame(width: CGFloat(min(120, 30 + seconds * 8)), height: 5)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(mine ? pink : Color.gray.opacity(0.15))
+        .foregroundColor(mine ? .white : .primary)
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+    }
+}
+
+struct HoldToTalkBar: View {
+    @ObservedObject var recorder: ChatVoiceRecorder
+    let onSend: (String, Int) -> Void
+    var body: some View {
+        Text(recorder.recording ? "松开发送 \(recorder.seconds) 秒" : "按住说话")
+            .font(.headline)
+            .frame(maxWidth: .infinity).padding(.vertical, 13)
+            .background(recorder.recording ? pink.opacity(0.25) : Color.gray.opacity(0.12))
+            .foregroundColor(recorder.recording ? pink : .primary)
+            .clipShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        if !recorder.recording { recorder.start() }
+                    }
+                    .onEnded { _ in
+                        if let result = recorder.stop() {
+                            onSend(result.base64, result.seconds)
+                        }
+                    }
+            )
+    }
+}
+
 // MARK: - Chat: couple pinned, real messages via backend
 struct ChatListPage: View {
     @ObservedObject var device: DeviceState
@@ -1531,18 +1650,6 @@ struct ChatListPage: View {
                         }
                     }
                 } header: { Text("置顶") }
-                Section {
-                    NavigationLink { VoicePage(device: device) } label: {
-                        HStack(spacing: 12) {
-                            ZStack { Circle().fill(pink.opacity(0.85)).frame(width: 52, height: 52)
-                                Image(systemName: "mic.fill").foregroundColor(.white) }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("语音消息").font(.headline)
-                                Text("录音保存，绑定后发给对方").font(.caption).foregroundColor(.secondary)
-                            }
-                        }.padding(.vertical, 4)
-                    }
-                } header: { Text("语音") }
                 Section {
                     if device.account == nil {
                         NavigationLink { AccountPage(device: device) } label: {
@@ -1619,6 +1726,8 @@ struct ChatPage: View {
     @State private var messages: [ChatMessage] = []
     @State private var draft = ""
     @State private var showStickers = false
+    @State private var voiceMode = false
+    @StateObject private var voiceRecorder = ChatVoiceRecorder()
     let stickers = ["❤️", "🥰", "😘", "🤗", "😂", "🥺", "😴", "👍", "🎉", "🌙", "☀️", "🍚"]
     var body: some View {
         VStack(spacing: 0) {
@@ -1632,13 +1741,26 @@ struct ChatPage: View {
                             HStack {
                                 if m.fromId == device.account?.id { Spacer() }
                                 VStack(alignment: m.fromId == device.account?.id ? .trailing : .leading, spacing: 2) {
-                                    Text(m.text.hasPrefix("[贴图]") ? String(m.text.dropFirst(4)) : m.text)
+                                    if m.kind == "voice" {
+                                        VoiceBubble(seconds: m.seconds ?? 1,
+                                                    mine: m.fromId == device.account?.id,
+                                                    playing: voiceRecorder.playingId == m.id)
+                                            .onTapGesture { voiceRecorder.play(id: m.id, base64: m.audio) }
+                                    } else {
+                                    if m.kind == "voice" {
+                                    VoiceBubble(seconds: m.seconds ?? 1,
+                                                mine: m.fromId == device.account?.id,
+                                                playing: voiceRecorder.playingId == m.id)
+                                        .onTapGesture { voiceRecorder.play(id: m.id, base64: m.audio) }
+                                } else {
+                                Text(m.text.hasPrefix("[贴图]") ? String(m.text.dropFirst(4)) : m.text)
                                         .font(m.text.hasPrefix("[贴图]") ? .system(size: 56) : .body)
                                         .padding(.horizontal, 14).padding(.vertical, 10)
                                         .background(m.fromId == device.account?.id
                                                     ? pink : Color.gray.opacity(0.15))
                                         .foregroundColor(m.fromId == device.account?.id ? .white : .primary)
                                         .clipShape(RoundedRectangle(cornerRadius: 18))
+                                    }
                                     Text(timeText(Date(timeIntervalSince1970: m.at / 1000)))
                                         .font(.caption2).foregroundColor(.secondary)
                                 }
@@ -1668,6 +1790,19 @@ struct ChatPage: View {
                 }.padding(12)
             }
             HStack(spacing: 10) {
+                Button { voiceMode.toggle(); showStickers = false } label: {
+                    Image(systemName: voiceMode ? "keyboard" : "mic.circle")
+                        .font(.title2).foregroundColor(pink)
+                }
+                if voiceMode {
+                    HoldToTalkBar(recorder: voiceRecorder) { base64, secs in
+                        Task {
+                            if await device.sendVoice(toId: otherId, audioBase64: base64, seconds: secs) {
+                                messages = await device.fetchMessages(withId: otherId)
+                            }
+                        }
+                    }
+                } else {
                 Button { showStickers.toggle() } label: {
                     Image(systemName: "face.smiling").font(.title2).foregroundColor(pink)
                 }
@@ -1678,6 +1813,7 @@ struct ChatPage: View {
                     .padding(.horizontal, 18).padding(.vertical, 9)
                     .background(pink).clipShape(Capsule())
                     .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
             }.padding(12)
         }
         .background(pageBg)
@@ -2407,7 +2543,6 @@ struct SettingsPage: View {
                 }
                 Section("更多") {
                     NavigationLink("共享清单") { SharedListPage() }
-                    NavigationLink("语音消息") { VoicePage(device: device) }
                     Button(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动") {
                         toggleLiveActivity()
                     }
@@ -2542,6 +2677,8 @@ struct GroupChatPage: View {
     @State private var messages: [GroupMessage] = []
     @State private var draft = ""
     @State private var showStickers = false
+    @State private var voiceMode = false
+    @StateObject private var voiceRecorder = ChatVoiceRecorder()
     let stickers = ["❤️", "🥰", "😘", "🤗", "😂", "🥺", "😴", "👍", "🎉", "🌙", "☀️", "🍚"]
     var body: some View {
         VStack(spacing: 0) {
@@ -2564,6 +2701,7 @@ struct GroupChatPage: View {
                                                 ? pink : Color.gray.opacity(0.15))
                                     .foregroundColor(m.fromId == device.account?.id ? .white : .primary)
                                     .clipShape(RoundedRectangle(cornerRadius: 18))
+                                }
                                 Text(timeText(Date(timeIntervalSince1970: m.at / 1000)))
                                     .font(.caption2).foregroundColor(.secondary)
                             }
@@ -2587,6 +2725,19 @@ struct GroupChatPage: View {
                 }.padding(12)
             }
             HStack(spacing: 10) {
+                Button { voiceMode.toggle(); showStickers = false } label: {
+                    Image(systemName: voiceMode ? "keyboard" : "mic.circle")
+                        .font(.title2).foregroundColor(pink)
+                }
+                if voiceMode {
+                    HoldToTalkBar(recorder: voiceRecorder) { base64, secs in
+                        Task {
+                            if await device.sendGroupVoice(groupId: group.id, audioBase64: base64, seconds: secs) {
+                                messages = await device.fetchGroupMessages(groupId: group.id)
+                            }
+                        }
+                    }
+                } else {
                 Button { showStickers.toggle() } label: {
                     Image(systemName: "face.smiling").font(.title2).foregroundColor(pink)
                 }
@@ -2606,6 +2757,7 @@ struct GroupChatPage: View {
                 .padding(.horizontal, 18).padding(.vertical, 9)
                 .background(pink).clipShape(Capsule())
                 .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
             }.padding(12)
         }
         .background(pageBg)
