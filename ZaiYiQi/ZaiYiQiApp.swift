@@ -73,6 +73,13 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var account: ServerUser? = nil
     @Published var partner: PartnerInfo? = nil
     @Published var incomingCall: IncomingCall? = nil
+    @Published var avatarConfig: AvatarConfig = AvatarConfig.from(
+        json: UserDefaults.standard.string(forKey: "avatarConfig")) ?? AvatarConfig()
+    func saveAvatar(_ c: AvatarConfig) {
+        avatarConfig = c
+        UserDefaults.standard.set(c.json, forKey: "avatarConfig")
+        uploadPresence(force: true)
+    }
     @Published var partnerTimeZone: TimeZone? = nil
     private var partnerTZKey = ""
     @Published var serverFriends: [FriendInfo] = []
@@ -864,7 +871,7 @@ struct PresenceInfo: Codable {
     var locked: Bool?; var lastUnlockAt: Double?; var lastLockAt: Double?
     var status: String?; var updatedAt: Double?; var homeLat: Double?; var homeLon: Double?
     var companyLat: Double?; var companyLon: Double?; var schoolLat: Double?; var schoolLon: Double?
-    var deviceModel: String?; var systemVersion: String?; var storageFree: String?
+    var deviceModel: String?; var systemVersion: String?; var storageFree: String?; var avatar: String?
 }
 struct FriendInfo: Codable, Identifiable {
     var id: Int; var name: String; var code: String
@@ -1036,7 +1043,7 @@ extension DeviceState {
             "place": placeName, "charging": charging, "network": network,
             "locked": lastLockState ?? !UIApplication.shared.isProtectedDataAvailable,
             "status": displayStatus, "visibility": visibility,
-            "deviceModel": deviceModelText,
+            "deviceModel": deviceModelText, "avatar": avatarConfig.json,
         ]
         if let loc = location { body["lat"] = loc.coordinate.latitude; body["lon"] = loc.coordinate.longitude }
         if let battery = battery { body["battery"] = battery }
@@ -1375,6 +1382,7 @@ struct MapPage: View {
     @State private var showARFind = false
     @State private var showFindPhone = false
     @State private var callMode: String? = nil
+    @State private var showAvatarCreator = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -1383,8 +1391,8 @@ struct MapPage: View {
                 span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)))
         }
     }
-    func personBubble(initial: String, label: String, color: Color, action: String = "") -> some View {
-        MapCharacterView(initial: initial, label: label, color: color, action: action)
+    func personBubble(initial: String, label: String, color: Color, action: String = "", avatar: AvatarConfig? = nil) -> some View {
+        MapCharacterView(initial: initial, label: label, color: color, action: action, avatar: avatar)
     }
     func mapAction(status: String?, charging: Bool?, speedKmh: Int = 0) -> String {
         if status == "开车中" { return "car" }
@@ -1406,7 +1414,7 @@ struct MapPage: View {
                                 label: "我" + (device.battery.map { " \($0)%" } ?? "")
                                     + (device.displayStatus != "无" ? " · \(device.displayStatus)" : ""),
                                 color: pink,
-                                action: mapAction(status: device.displayStatus, charging: device.charging, speedKmh: device.speedKmh))
+                                action: mapAction(status: device.displayStatus, charging: device.charging, speedKmh: device.speedKmh), avatar: device.avatarConfig)
                                 .onTapGesture { zoom(to: loc.coordinate); showMyCard = true }
                         }
                     }
@@ -1418,7 +1426,7 @@ struct MapPage: View {
                                 label: partner.name + (pp.battery.map { " \($0)%" } ?? "")
                                     + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
                                 color: Color(red: 0.45, green: 0.85, blue: 0.55),
-                                action: mapAction(status: pp.status, charging: pp.charging))
+                                action: mapAction(status: pp.status, charging: pp.charging), avatar: AvatarConfig.from(json: pp.avatar))
                                 .onTapGesture { zoom(to: coord); showPartnerCard = true }
                         }
                     }
@@ -1430,7 +1438,7 @@ struct MapPage: View {
                                     label: f.name + (pp.battery.map { " \($0)%" } ?? "")
                                         + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
                                     color: Color(red: 0.35, green: 0.65, blue: 0.95),
-                                    action: mapAction(status: pp.status, charging: pp.charging))
+                                    action: mapAction(status: pp.status, charging: pp.charging), avatar: AvatarConfig.from(json: pp.avatar))
                                     .onTapGesture { zoom(to: coord) }
                             }
                         }
@@ -1518,6 +1526,7 @@ struct MapPage: View {
             .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
             .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
             .sheet(isPresented: $showFindPhone) { FindPhonePage(device: device) }
+            .sheet(isPresented: $showAvatarCreator) { AvatarCreatorPage(device: device) }
             .sheet(item: Binding(get: { callMode.map { CallModeItem(mode: $0) } },
                                  set: { if $0 == nil { callMode = nil } })) { item in
                 CallPickerPage(device: device, mode: item.mode)
@@ -1721,7 +1730,10 @@ bigButton("视频通话", "video.fill") { callMode = "video" }
                             bigButton("一起看视频", "play.rectangle.fill") { showWatch = true }
                         }
                     }
-                    bigButton("屏幕共享", "rectangle.on.rectangle") { callMode = "screen" }
+                    HStack(spacing: 10) {
+                        bigButton("屏幕共享", "rectangle.on.rectangle") { callMode = "screen" }
+                        bigButton("捏小人", "person.crop.circle.badge.plus") { showAvatarCreator = true }
+                    }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
                         smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindPhone = true }
@@ -2692,7 +2704,7 @@ struct AccountPage: View {
                     if mode == "注册" {
                         TextField("你的名字", text: $name)
                     } else {
-                        TextField("佘号", text: $code)
+                        TextField("佘号", text: $code).keyboardType(.numberPad)
                             .textInputAutocapitalization(.characters)
                     }
                     SecureField("密码（至少 4 位）", text: $password)
@@ -2832,7 +2844,7 @@ struct AddFriendPage: View {
                 }
             } else {
                 Section("好友的佘号") {
-                    TextField("填对方的佘号", text: $code)
+                    TextField("填对方的佘号", text: $code).keyboardType(.numberPad)
                         .textInputAutocapitalization(.characters)
                     if let account = device.account {
                     }
@@ -3980,6 +3992,7 @@ struct MapCharacterView: View {
     var label: String
     var color: Color
     var action: String
+    var avatar: AvatarConfig? = nil
     @State private var bob = false
     var badge: (icon: String, color: Color)? {
         switch action {
@@ -3995,15 +4008,18 @@ struct MapCharacterView: View {
         VStack(spacing: 2) {
             ZStack(alignment: .topTrailing) {
                 VStack(spacing: 0) {
-                    ZStack {
-                        Circle().fill(color).frame(width: 34, height: 34)
-                            .overlay(Circle().stroke(.white, lineWidth: 2.5))
-                        Text(initial).font(.subheadline.bold()).foregroundColor(.white)
+                    if let avatar = avatar {
+                        AvatarView(config: avatar, height: 56)
+                    } else {
+                        ZStack {
+                            Circle().fill(color).frame(width: 34, height: 34)
+                                .overlay(Circle().stroke(.white, lineWidth: 2.5))
+                            Text(initial).font(.subheadline.bold()).foregroundColor(.white)
+                        }
+                        Capsule().fill(color.opacity(0.85)).frame(width: 22, height: 12)
+                            .overlay(Capsule().stroke(.white, lineWidth: 2))
+                            .offset(y: -4)
                     }
-                    // little body
-                    Capsule().fill(color.opacity(0.85)).frame(width: 22, height: 12)
-                        .overlay(Capsule().stroke(.white, lineWidth: 2))
-                        .offset(y: -4)
                     if action == "car" {
                         Image(systemName: "car.fill").font(.system(size: 20))
                             .foregroundColor(pink)
