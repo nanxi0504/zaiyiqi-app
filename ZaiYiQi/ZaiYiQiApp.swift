@@ -1214,16 +1214,16 @@ struct MapPage: View {
                 span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)))
         }
     }
-    func personBubble(initial: String, label: String, color: Color) -> some View {
-        VStack(spacing: 4) {
-            ZStack {
-                Circle().fill(color).frame(width: 56, height: 56)
-                    .overlay(Circle().stroke(.white, lineWidth: 3)).shadow(radius: 6)
-                Text(initial).font(.title3.bold()).foregroundColor(.white)
-            }
-            Text(label).font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.white).clipShape(Capsule()).shadow(radius: 3)
-        }
+    func personBubble(initial: String, label: String, color: Color, action: String = "") -> some View {
+        MapCharacterView(initial: initial, label: label, color: color, action: action)
+    }
+    func mapAction(status: String?, charging: Bool?, speedKmh: Int = 0) -> String {
+        if status == "开车中" { return "car" }
+        if status == "睡觉" { return "sleep" }
+        if charging == true { return "charge" }
+        if speedKmh >= 2 { return "walk" }
+        if status == "忙碌" { return "busy" }
+        return ""
     }
 
     var body: some View {
@@ -1236,7 +1236,8 @@ struct MapPage: View {
                             personBubble(initial: "我",
                                 label: "我" + (device.battery.map { " \($0)%" } ?? "")
                                     + (device.displayStatus != "无" ? " · \(device.displayStatus)" : ""),
-                                color: pink)
+                                color: pink,
+                                action: mapAction(status: device.displayStatus, charging: device.charging, speedKmh: device.speedKmh))
                                 .onTapGesture { zoom(to: loc.coordinate) }
                         }
                     }
@@ -1247,7 +1248,8 @@ struct MapPage: View {
                             personBubble(initial: String(partner.name.prefix(1)),
                                 label: partner.name + (pp.battery.map { " \($0)%" } ?? "")
                                     + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
-                                color: Color(red: 0.45, green: 0.85, blue: 0.55))
+                                color: Color(red: 0.45, green: 0.85, blue: 0.55),
+                                action: mapAction(status: pp.status, charging: pp.charging))
                                 .onTapGesture { zoom(to: coord); showPartnerCard = true }
                         }
                     }
@@ -1258,7 +1260,8 @@ struct MapPage: View {
                                 personBubble(initial: String(f.name.prefix(1)),
                                     label: f.name + (pp.battery.map { " \($0)%" } ?? "")
                                         + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
-                                    color: Color(red: 0.35, green: 0.65, blue: 0.95))
+                                    color: Color(red: 0.35, green: 0.65, blue: 0.95),
+                                    action: mapAction(status: pp.status, charging: pp.charging))
                                     .onTapGesture { zoom(to: coord) }
                             }
                         }
@@ -3695,6 +3698,68 @@ extension SettingsPage {
             } catch {
                 liveActivityOn = false
             }
+        }
+    }
+}
+
+// MARK: - Map character: small person on the map, action by status
+struct MapCharacterView: View {
+    var initial: String
+    var label: String
+    var color: Color
+    var action: String
+    @State private var bob = false
+    var badge: (icon: String, color: Color)? {
+        switch action {
+        case "sleep": return ("moon.zzz.fill", Color(red: 0.55, green: 0.45, blue: 0.95))
+        case "car": return ("car.fill", pink)
+        case "charge": return ("bolt.fill", Color(red: 0.2, green: 0.75, blue: 0.35))
+        case "walk": return ("figure.walk", Color(red: 0.2, green: 0.6, blue: 0.95))
+        case "busy": return ("briefcase.fill", Color(red: 0.95, green: 0.6, blue: 0.2))
+        default: return nil
+        }
+    }
+    var body: some View {
+        VStack(spacing: 2) {
+            ZStack(alignment: .topTrailing) {
+                VStack(spacing: 0) {
+                    ZStack {
+                        Circle().fill(color).frame(width: 34, height: 34)
+                            .overlay(Circle().stroke(.white, lineWidth: 2.5))
+                        Text(initial).font(.subheadline.bold()).foregroundColor(.white)
+                    }
+                    // little body
+                    Capsule().fill(color.opacity(0.85)).frame(width: 22, height: 12)
+                        .overlay(Capsule().stroke(.white, lineWidth: 2))
+                        .offset(y: -4)
+                    if action == "car" {
+                        Image(systemName: "car.fill").font(.system(size: 20))
+                            .foregroundColor(pink)
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(.white).clipShape(Capsule()).shadow(radius: 3)
+                            .offset(y: -6)
+                    }
+                }
+                if let badge = badge, action != "car" {
+                    Image(systemName: badge.icon).font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 20, height: 20)
+                        .background(badge.color).clipShape(Circle())
+                        .overlay(Circle().stroke(.white, lineWidth: 2))
+                        .offset(x: 8, y: -6)
+                }
+                if action == "sleep" {
+                    Text("Zzz").font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(red: 0.55, green: 0.45, blue: 0.95))
+                        .offset(x: 22, y: -14)
+                }
+            }
+            .shadow(radius: 4)
+            .offset(y: bob ? -3 : 0)
+            .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: bob)
+            .onAppear { bob = true }
+            Text(label).font(.caption2.bold()).padding(.horizontal, 7).padding(.vertical, 2)
+                .background(.white).clipShape(Capsule()).shadow(radius: 3)
         }
     }
 }
