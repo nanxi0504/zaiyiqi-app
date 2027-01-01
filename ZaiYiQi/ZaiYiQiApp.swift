@@ -144,6 +144,25 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         UserDefaults.standard.set(c.longitude, forKey: "homeLon")
         addEvent(icon: "house.fill", title: "设置了家的位置", detail: placeName)
     }
+    func clearHome() {
+        homeCoordinate = nil
+        UserDefaults.standard.removeObject(forKey: "homeLat")
+        UserDefaults.standard.removeObject(forKey: "homeLon")
+        addEvent(icon: "house.slash", title: "取消了家的位置", detail: "本机记录")
+    }
+    // How long at current place: walk track points backwards while within 200m of now.
+    var stayDurationText: String {
+        guard let loc = location else { return "暂无" }
+        var since = Date()
+        for pt in trackPoints.reversed() {
+            let d = loc.distance(from: CLLocation(latitude: pt.lat, longitude: pt.lon))
+            if d <= 200 { since = pt.date } else { break }
+        }
+        let mins = Int(Date().timeIntervalSince(since) / 60)
+        if mins < 1 { return "刚到" }
+        if mins < 60 { return "呆了 \(mins) 分钟" }
+        return "呆了 \(mins / 60) 小时 \(mins % 60) 分"
+    }
     func setAnniversary(_ date: Date?) {
         anniversary = date
         if let date = date { UserDefaults.standard.set(date, forKey: "anniversary") }
@@ -537,6 +556,7 @@ struct MapPage: View {
     @State private var showTrack = false
     @State private var liveActivityOn = false
     @State private var showFindAlert = false
+    @State private var showSettings = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -591,6 +611,12 @@ struct MapPage: View {
                     Spacer()
                     HStack {
                         Spacer()
+                        VStack(spacing: 12) {
+                        Button { showSettings = true } label: {
+                            Image(systemName: "gearshape.fill").font(.title3).foregroundColor(pink)
+                                .frame(width: 52, height: 52).background(.white).clipShape(Circle())
+                                .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+                        }.buttonStyle(PressStyle())
                         Button {
                             if let loc = device.location { zoom(to: loc.coordinate) }
                             else { device.requestLocation() }
@@ -598,6 +624,7 @@ struct MapPage: View {
                             Image(systemName: "location.fill").font(.title3).foregroundColor(pink)
                                 .frame(width: 52, height: 52).background(.white).clipShape(Circle())
                                 .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+                        }.buttonStyle(PressStyle())
                         }
                     }
                     .padding(.horizontal, 16).padding(.bottom, 12)
@@ -627,6 +654,7 @@ struct MapPage: View {
                 }.padding(20).presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showTrack) { TrackPage(device: device) }
+            .sheet(isPresented: $showSettings) { SettingsPage(device: device) }
             .alert("还没绑定对方", isPresented: $showFindAlert) {
                 Button("好", role: .cancel) {}
             } message: { Text("绑定对方之后，点这里对方手机会响铃震动。现在还没绑定，对方手机不会响。") }
@@ -752,7 +780,7 @@ struct MapPage: View {
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(pink.opacity(0.12)).clipShape(Capsule())
                         }
-                        Text(device.placeName).font(.subheadline).foregroundColor(.secondary)
+                        Text("\(device.placeName) · \(device.stayDurationText)").font(.subheadline).foregroundColor(.secondary)
                     }
                     Spacer()
                     VStack(alignment: .trailing) {
@@ -784,94 +812,34 @@ struct MapPage: View {
                     if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
                 }
             } else {
-                ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 14) {
-                      Group {
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                            infoCard("我的电量", batteryText + (device.charging ? " · 充电中" : ""))
-                            infoCard("我的网络", device.network)
-                            infoCard("我的步数", stepsText)
-                            infoCard("我这边天气", device.weatherText ?? "暂无")
-                            if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
-                            infoCard("本次打开佘", timeText(device.openedAt))
-                            infoCard("睡眠", device.sleepText ?? "暂无")
-                        }
-                        HStack(spacing: 10) {
-                            smallButton("设置家的位置（绑定情侣后互看）", "house.fill") { device.setHomeHere() }
-                            smallButton("纪念日 \(device.anniversaryText)", "heart.fill") {
-                                anniversaryDraft = device.anniversary ?? Date()
-                                showAnniversaryPicker = true
-                            }
-                        }
-                        Text("我去过哪").font(.headline)
-                        Text(device.visitedPlaces.isEmpty ? "暂无记录" : device.visitedPlaces.joined(separator: " → "))
-                            .foregroundColor(.secondary)
-
-                        Text("我的状态牌").font(.headline)
-                        Picker("状态", selection: Binding(
-                            get: { device.myStatus },
-                            set: { device.setStatus($0) })) {
-                            Text("无").tag("无")
-                            Text("忙碌").tag("忙碌")
-                            Text("睡觉").tag("睡觉")
-                            Text("开车中").tag("开车中")
-                        }.pickerStyle(.segmented)
-                        if device.isDriving {
-                            Text("正在开车，状态自动显示开车中").font(.caption).foregroundColor(.secondary)
-                        }
-                        HStack(spacing: 10) {
-                            smallButton("轨迹", "map.fill") { showTrack = true }
-                            ShareLink(item: device.emergencyText) {
-                                Label("紧急求助", systemImage: "sos.circle.fill")
-                                    .font(.subheadline.bold())
-                                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                                    .background(Color.red.opacity(0.12)).foregroundColor(.red)
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        infoCard("我最后在线", device.lastOnlineText)
-                        smallButton(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动",
-                                    "lock.rectangle.stack") { toggleLiveActivity() }
-                        Text("桌面小组件：长按桌面添加「佘」小组件，看自己位置和电量")
-                            .font(.caption).foregroundColor(.secondary)
-
-                        Divider()
-                        Text("对方").font(.headline)
-                        Toggle("附近提醒（相距小于 500 米）", isOn: Binding(
-                            get: { device.nearbyAlertOn },
-                            set: { device.setNearbyAlert($0) }))
-                        Toggle("预计到达", isOn: Binding(
-                            get: { device.etaOn },
-                            set: { device.setEta($0) }))
-                        infoCard("对方最后在线", "还没绑定对方")
-                        bigButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindAlert = true }
-                        NotBoundView(what: "位置和状态")
-                      }
-                      Group {
-                        HStack(spacing: 10) {
-                            bigButton("绑定对方", "heart.fill") { showBindAlert = true }
-                        }
-                        HStack(spacing: 10) {
-                            bigButton("语音通话", "phone.fill") { showBindAlert = true }
-                            bigButton("视频通话", "video.fill") { showBindAlert = true }
-                        }
-                        bigButton("屏幕共享", "rectangle.on.rectangle") { showBindAlert = true }
-                        bigButton("一起听歌", "music.note") { showBindAlert = true }
-                        Divider()
-                        Text("好友").font(.headline)
-                        Text("暂无好友").foregroundColor(.secondary)
-                        Text("我的位置对好友").font(.subheadline.bold())
-                        Picker("隐身", selection: $visibility) {
-                            Text("精准位置").tag("精准位置")
-                            Text("模糊位置").tag("模糊位置")
-                            Text("冻结位置").tag("冻结位置")
-                        }.pickerStyle(.segmented)
-                        bigButton("加好友", "person.badge.plus") { showBindAlert = true }
-                      }
+                // Core only, one screen, no long scrolling. Settings live in SettingsPage.
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        infoCard("我的网络", device.network)
+                        infoCard("我这边天气", device.weatherText ?? "暂无")
+                        infoCard("我的步数", stepsText)
+                        if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
                     }
-                    .padding(.bottom, 8)
+                    HStack(spacing: 10) {
+                        infoCard("在这个位置", device.stayDurationText)
+                        infoCard("睡眠", device.sleepText ?? "暂无")
+                    }
+                    HStack(spacing: 10) {
+                        bigButton("语音通话", "phone.fill") { showBindAlert = true }
+                        bigButton("视频通话", "video.fill") { showBindAlert = true }
+                    }
+                    HStack(spacing: 10) {
+                        smallButton("轨迹", "map.fill") { showTrack = true }
+                        smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindAlert = true }
+                        ShareLink(item: device.emergencyText) {
+                            Label("紧急求助", systemImage: "sos.circle.fill")
+                                .font(.subheadline.bold())
+                                .frame(maxWidth: .infinity).padding(.vertical, 12)
+                                .background(Color.red.opacity(0.12)).foregroundColor(.red)
+                                .clipShape(Capsule())
+                        }
+                    }
                 }
-                .frame(maxHeight: 520)
             }
         }
         .padding(18)
@@ -1430,5 +1398,130 @@ struct BeatingHeart: View {
                     beat = true
                 }
             }
+    }
+}
+
+// MARK: - Settings page: everything that used to pile into the bottom sheet
+struct SettingsPage: View {
+    @ObservedObject var device: DeviceState
+    @Environment(\.dismiss) var dismiss
+    @State private var visibility = "精准位置"
+    @State private var showBindAlert = false
+    @State private var showAnniversaryPicker = false
+    @State private var anniversaryDraft = Date()
+    @State private var liveActivityOn = false
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("情侣") {
+                    Button("绑定对方") { showBindAlert = true }
+                    Button("纪念日 \(device.anniversaryText)") {
+                        anniversaryDraft = device.anniversary ?? Date()
+                        showAnniversaryPicker = true
+                    }
+                    if device.homeCoordinate == nil {
+                        Button("设置家的位置（绑定情侣后互看）") { device.setHomeHere() }
+                    } else {
+                        Button("重设家的位置为当前位置") { device.setHomeHere() }
+                        Button("取消家的位置", role: .destructive) { device.clearHome() }
+                    }
+                    Toggle("附近提醒（相距小于 500 米）", isOn: Binding(
+                        get: { device.nearbyAlertOn },
+                        set: { device.setNearbyAlert($0) }))
+                    Toggle("预计到达", isOn: Binding(
+                        get: { device.etaOn },
+                        set: { device.setEta($0) }))
+                }
+                Section("我的状态牌") {
+                    Picker("状态", selection: Binding(
+                        get: { device.myStatus },
+                        set: { device.setStatus($0) })) {
+                        Text("无").tag("无")
+                        Text("忙碌").tag("忙碌")
+                        Text("睡觉").tag("睡觉")
+                        Text("开车中").tag("开车中")
+                    }.pickerStyle(.segmented)
+                    if device.isDriving {
+                        Text("正在开车，状态自动显示开车中")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                Section("好友与隐身") {
+                    Text("暂无好友").foregroundColor(.secondary)
+                    Picker("我的位置对好友", selection: $visibility) {
+                        Text("精准位置").tag("精准位置")
+                        Text("模糊位置").tag("模糊位置")
+                        Text("冻结位置").tag("冻结位置")
+                    }.pickerStyle(.segmented)
+                    Button("加好友") { showBindAlert = true }
+                }
+                Section("更多") {
+                    NavigationLink("共享清单") { SharedListPage() }
+                    NavigationLink("语音消息") { VoicePage() }
+                    Button(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动") {
+                        toggleLiveActivity()
+                    }
+                    Text("桌面小组件：长按桌面添加「佘」小组件，看自己位置和电量")
+                        .font(.caption).foregroundColor(.secondary)
+                    Button("屏幕共享") { showBindAlert = true }
+                    Button("一起听歌") { showBindAlert = true }
+                }
+                Section("我去过哪") {
+                    Text(device.visitedPlaces.isEmpty ? "暂无记录"
+                         : device.visitedPlaces.joined(separator: " → "))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .alert("还没绑定对方", isPresented: $showBindAlert) {
+                Button("好", role: .cancel) {}
+            } message: { Text("对方也要装佘，绑定之后才能用这个功能。") }
+            .sheet(isPresented: $showAnniversaryPicker) {
+                VStack(spacing: 16) {
+                    Text("纪念日").font(.headline)
+                    DatePicker("在一起的日子", selection: $anniversaryDraft, displayedComponents: .date)
+                        .datePickerStyle(.graphical)
+                    Button("保存") {
+                        device.setAnniversary(anniversaryDraft)
+                        showAnniversaryPicker = false
+                    }.font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
+                        .background(pink).foregroundColor(.white).clipShape(Capsule())
+                    if device.anniversary != nil {
+                        Button("清除", role: .destructive) {
+                            device.setAnniversary(nil)
+                            showAnniversaryPicker = false
+                        }
+                    }
+                }.padding(20).presentationDetents([.medium, .large])
+            }
+        }
+    }
+    func toggleLiveActivity() {
+        if liveActivityOn {
+            liveActivityOn = false
+            Task {
+                for activity in Activity<SheActivityAttributes>.activities {
+                    await activity.end(nil, dismissalPolicy: .immediate)
+                }
+            }
+        } else {
+            let state = SheActivityAttributes.ContentState(
+                place: device.placeName,
+                battery: device.battery ?? -1,
+                status: device.displayStatus)
+            do {
+                _ = try Activity.request(attributes: SheActivityAttributes(),
+                                         content: ActivityContent(state: state, staleDate: nil))
+                liveActivityOn = true
+            } catch {
+                liveActivityOn = false
+            }
+        }
     }
 }
