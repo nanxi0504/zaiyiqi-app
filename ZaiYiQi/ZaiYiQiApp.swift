@@ -80,6 +80,13 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var burnSeconds = 10
     @Published var appBackground: UIImage? = nil
     @Published var chatBackground: UIImage? = nil
+    @Published var notifySound: String = "默认"
+    func playNotifySound() {
+        let ids: [String: SystemSoundID] = [
+            "默认": 1007, "清脆": 1057, "柔和": 1003, "叮咚": 1013, "警报": 1005,
+        ]
+        if let id = ids[notifySound] { AudioServicesPlaySystemSound(id) }
+    }
     var deviceModelText: String {
         var systemInfo = utsname()
         uname(&systemInfo)
@@ -216,6 +223,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         lowBatteryAlertOn = d.object(forKey: "lowBatteryAlertOn") as? Bool ?? true
         burnOn = d.bool(forKey: "burnOn")
         burnSeconds = d.object(forKey: "burnSeconds") as? Int ?? 10
+        notifySound = d.string(forKey: "notifySound") ?? "默认"
         loadBackgrounds()
         if d.object(forKey: "companyLat") != nil {
             companyCoordinate = CLLocationCoordinate2D(latitude: d.double(forKey: "companyLat"),
@@ -414,8 +422,10 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
             .requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
     func notify(_ title: String, _ body: String) {
+        playNotifySound()
         let content = UNMutableNotificationContent()
-        content.title = title; content.body = body; content.sound = .default
+        content.title = title; content.body = body
+        content.sound = notifySound == "静音" ? nil : .default
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }
@@ -2097,8 +2107,15 @@ struct ChatPage: View {
             }
         }
         .task {
+            var firstLoad = true
             while !Task.isCancelled {
-                messages = await device.fetchMessages(withId: otherId)
+                let fresh = await device.fetchMessages(withId: otherId)
+                if !firstLoad, fresh.count > messages.count,
+                   fresh.last?.fromId != device.account?.id {
+                    device.playNotifySound()
+                }
+                firstLoad = false
+                messages = fresh
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
@@ -2716,7 +2733,19 @@ struct SettingsPage: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("背景") {
+                Section("背景与声音") {
+                    Picker("通知声音", selection: Binding(
+                        get: { device.notifySound },
+                        set: { device.notifySound = $0
+                               UserDefaults.standard.set($0, forKey: "notifySound")
+                               device.playNotifySound() })) {
+                        Text("默认").tag("默认")
+                        Text("清脆").tag("清脆")
+                        Text("柔和").tag("柔和")
+                        Text("叮咚").tag("叮咚")
+                        Text("警报").tag("警报")
+                        Text("静音").tag("静音")
+                    }
                     PhotosPicker(selection: $appBgItem, matching: .images) {
                         Label("软件背景图", systemImage: "photo")
                     }
