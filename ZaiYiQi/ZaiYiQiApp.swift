@@ -2,10 +2,13 @@ import SwiftUI
 import MapKit
 import CoreLocation
 import CoreMotion
+import HealthKit
 import Network
 import UIKit
 import AVFoundation
 import UserNotifications
+import ActivityKit
+import WidgetKit
 import PhotosUI
 import Speech
 import AVKit
@@ -184,6 +187,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let pedometer = CMPedometer()
     private let activityManager = CMMotionActivityManager()
     private let monitor = NWPathMonitor()
+    private let healthStore = HKHealthStore()
     private var automotive = false
     private var sustainedFast = false
     private var fastSince: Date? = nil
@@ -397,9 +401,41 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         return "\(unlockCounts[dayKey(day)] ?? 0) 次"
     }
 
-    // Sleep: HealthKit entitlement removed for self-sign install compatibility
-    func requestSleep() { sleepText = nil }
-    func loadSleep(on day: Date, completion: @escaping (String?) -> Void) { completion(nil) }
+    // MARK: sleep from HealthKit (real data only)
+    func requestSleep() {
+        guard HKHealthStore.isHealthDataAvailable(),
+              let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return }
+        healthStore.requestAuthorization(toShare: nil, read: [sleepType]) { [weak self] _, _ in
+            self?.loadSleep(on: Date()) { text in
+                DispatchQueue.main.async { self?.sleepText = text }
+            }
+        }
+    }
+    func loadSleep(on day: Date, completion: @escaping (String?) -> Void) {
+        guard HKHealthStore.isHealthDataAvailable(),
+              let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else {
+            completion(nil); return
+        }
+        let cal = Calendar.current
+        let start = cal.date(byAdding: .hour, value: -6, to: cal.startOfDay(for: day))!
+        let end = min(Date(), cal.date(byAdding: .hour, value: 12, to: cal.startOfDay(for: day))!)
+        guard end > start else { completion(nil); return }
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
+        let query = HKSampleQuery(sampleType: sleepType, predicate: predicate,
+                                  limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, _ in
+            var seconds: TimeInterval = 0
+            for sample in (samples as? [HKCategorySample]) ?? [] {
+                let v = HKCategoryValueSleepAnalysis(rawValue: sample.value)
+                if v == .asleepCore || v == .asleepDeep || v == .asleepREM || v == .asleepUnspecified {
+                    seconds += sample.endDate.timeIntervalSince(sample.startDate)
+                }
+            }
+            guard seconds > 0 else { completion(nil); return }
+            let mins = Int(seconds / 60)
+            completion(mins >= 60 ? "\(mins / 60) 小时 \(mins % 60) 分" : "\(mins) 分")
+        }
+        healthStore.execute(query)
+    }
 
     var displayStatus: String { isDriving ? "开车中" : myStatus }
     func setStatus(_ status: String) {
@@ -448,7 +484,20 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         UserDefaults.standard.removeObject(forKey: kind + "Lon")
         uploadPresence(force: true)
     }
-    func syncWidgetData() {}
+    func syncWidgetData() {
+        let d = UserDefaults(suiteName: "group.com.nanxi.zaiyiqi")
+        d?.set(placeName, forKey: "widgetPlace")
+        d?.set(battery ?? -1, forKey: "widgetBattery")
+        d?.set(displayStatus, forKey: "widgetStatus")
+        if let partner = partner {
+            var line = "\(partner.name) · \(partnerScreenText)"
+            if let dist = partnerDistanceText { line += " · \(dist)" }
+            d?.set(line, forKey: "widgetPartner")
+        } else {
+            d?.removeObject(forKey: "widgetPartner")
+        }
+        WidgetCenter.shared.reloadAllTimelines()
+    }
     // Screen-on estimate from own lock/unlock records. iOS gives no real
     // screen time or other-app records; this is an estimate, labelled so.
     func screenEstimateText(events list: [OwnEvent], on day: Date) -> String {
@@ -2935,6 +2984,7 @@ struct SettingsPage: View {
     @State private var anniversaryDraft = Date()
     @State private var appBgItem: PhotosPickerItem? = nil
     @State private var chatBgItem: PhotosPickerItem? = nil
+    @State private var liveActivityOn = false
     var body: some View {
         NavigationStack {
             Form {
@@ -3067,6 +3117,9 @@ struct SettingsPage: View {
                 }
                 Section("更多") {
                     NavigationLink("共享清单") { SharedListPage() }
+                    Button(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动") {
+                        toggleLiveActivity()
+                    }
                     NavigationLink("屏幕共享") { BindPage(device: device) }
                     NavigationLink("一起听歌") { BindPage(device: device) }
                 }
@@ -3608,6 +3661,40 @@ struct VideoCallPage: View {
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { camera.start() }
             .onDisappear { camera.stop() }
+        }
+    }
+}
+
+// MARK: - Lock screen Live Activity (restored)
+struct SheActivityAttributes: ActivityAttributes {
+    struct ContentState: Codable, Hashable {
+        var place: String
+        var battery: Int
+        var status: String
+    }
+}
+
+extension SettingsPage {
+    func toggleLiveActivity() {
+        if liveActivityOn {
+            liveActivityOn = false
+            Task {
+                for activity in Activity<SheActivityAttributes>.activities {
+                    await activity.end(nil, dismissalPolicy: .immediate)
+                }
+            }
+        } else {
+            let state = SheActivityAttributes.ContentState(
+                place: device.placeName,
+                battery: device.battery ?? -1,
+                status: device.displayStatus)
+            do {
+                _ = try Activity.request(attributes: SheActivityAttributes(),
+                                         content: ActivityContent(state: state, staleDate: nil))
+                liveActivityOn = true
+            } catch {
+                liveActivityOn = false
+            }
         }
     }
 }
