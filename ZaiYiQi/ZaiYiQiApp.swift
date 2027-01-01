@@ -138,6 +138,44 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var prevPartnerLowBattery = false
     @Published var visibility: String = "精准位置"
     var isBound: Bool { partner != nil }
+    var coupleDays: Int {
+        if let a = anniversary {
+            return max(1, (Calendar.current.dateComponents([.day],
+                from: Calendar.current.startOfDay(for: a),
+                to: Calendar.current.startOfDay(for: Date())).day ?? 0) + 1)
+        }
+        if let start = UserDefaults.standard.object(forKey: "boundSince") as? Date {
+            return max(1, (Calendar.current.dateComponents([.day],
+                from: Calendar.current.startOfDay(for: start),
+                to: Calendar.current.startOfDay(for: Date())).day ?? 0) + 1)
+        }
+        return 1
+    }
+    var coupleLevel: Int {
+        switch coupleDays {
+        case ..<7: return 1
+        case ..<30: return 2
+        case ..<100: return 3
+        case ..<200: return 4
+        case ..<365: return 5
+        case ..<730: return 6
+        default: return 7
+        }
+    }
+    var coupleLevelTitle: String {
+        ["", "初遇", "心动", "热恋", "默契", "长情", "相守", "白头"][coupleLevel]
+    }
+    var coupleFrameColors: [Color] {
+        switch coupleLevel {
+        case 1: return [Color.gray.opacity(0.5), Color.gray.opacity(0.5)]
+        case 2: return [pink.opacity(0.7), pink.opacity(0.7)]
+        case 3: return [pink, Color(red: 0.45, green: 0.85, blue: 0.55)]
+        case 4: return [Color.orange, pink]
+        case 5: return [Color.purple, pink]
+        case 6: return [Color(red: 0.85, green: 0.65, blue: 0.2), Color.orange]
+        default: return [Color(red: 1, green: 0.84, blue: 0), Color(red: 0.85, green: 0.65, blue: 0.2)]
+        }
+    }
     private var token: String? = nil
     private var lastPresenceUpload: Date? = nil
     private var syncTimer: Timer? = nil
@@ -795,6 +833,10 @@ extension DeviceState {
             await MainActor.run {
                 self.account = r.me
                 self.partner = r.partner
+                if r.partner != nil,
+                   UserDefaults.standard.object(forKey: "boundSince") == nil {
+                    UserDefaults.standard.set(Date(), forKey: "boundSince")
+                }
                 self.serverFriends = r.friends
                 self.couplePending = r.couplePending
                 self.groups = r.groups ?? []
@@ -1318,9 +1360,10 @@ struct MapPage: View {
         ZStack {
             Circle().fill(color).frame(width: 48, height: 48)
                 .overlay(Circle().stroke(
-                    LinearGradient(colors: [pink, Color(red: 0.45, green: 0.85, blue: 0.55)],
+                    LinearGradient(colors: device.isBound ? device.coupleFrameColors
+                                   : [pink, Color(red: 0.45, green: 0.85, blue: 0.55)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing),
-                    lineWidth: 3))
+                    lineWidth: device.isBound ? CGFloat(2 + device.coupleLevel) : 3))
                 .shadow(color: pink.opacity(0.35), radius: 6, y: 2)
             Text(initial).font(.headline.bold()).foregroundColor(.white)
         }
@@ -1350,6 +1393,8 @@ struct MapPage: View {
                     ECGLine().frame(width: 110, height: 24)
                     Text(device.partnerDistanceText ?? "距离暂无")
                         .font(.caption.bold()).foregroundColor(pink)
+                    Text("Lv.\(device.coupleLevel) \(device.coupleLevelTitle) · 第\(device.coupleDays)天")
+                        .font(.caption2.bold()).foregroundColor(.secondary)
                 }
             } else {
                 // Unbound: only my avatar, no fake partner.
@@ -3145,14 +3190,18 @@ struct PartnerCardPage: View {
                             Circle().fill(Color(red: 0.45, green: 0.85, blue: 0.55))
                                 .frame(width: 120, height: 120)
                                 .overlay(Circle().stroke(
-                                    LinearGradient(colors: [pink, Color(red: 0.45, green: 0.85, blue: 0.55)],
+                                    LinearGradient(colors: device.coupleFrameColors,
                                                    startPoint: .topLeading, endPoint: .bottomTrailing),
-                                    lineWidth: 4))
+                                    lineWidth: CGFloat(3 + device.coupleLevel)))
                                 .shadow(color: pink.opacity(0.35), radius: 12, y: 4)
                             Text(String(partner.name.prefix(1)))
                                 .font(.system(size: 52, weight: .bold)).foregroundColor(.white)
                         }
                         Text(partner.name).font(.title.bold())
+                        Text("情侣 Lv.\(device.coupleLevel) \(device.coupleLevelTitle) · 绑定第\(device.coupleDays)天")
+                            .font(.headline).foregroundColor(pink)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(pink.opacity(0.12)).clipShape(Capsule())
                         Text(device.partnerScreenText).font(.headline).foregroundColor(pink)
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                             infoCard("相距", device.partnerDistanceText ?? "暂无")
