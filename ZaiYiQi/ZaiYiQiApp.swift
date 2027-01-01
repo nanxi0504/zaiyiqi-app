@@ -73,24 +73,6 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     // Backend account + real partner/friend data (nil/empty until server says so)
     @Published var account: ServerUser? = nil
     @Published var partner: PartnerInfo? = nil
-    @Published var incomingCall: IncomingCall? = nil
-    @Published var updateURL: String? = nil
-    func checkUpdate() {
-        struct V: Decodable { var build: Int; var url: String }
-        Task {
-            if let v: V = try? await api("/api/version") {
-                let mine = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
-                await MainActor.run { self.updateURL = v.build > mine ? v.url : nil }
-            }
-        }
-    }
-    @Published var avatarConfig: AvatarConfig = AvatarConfig.from(
-        json: UserDefaults.standard.string(forKey: "avatarConfig")) ?? AvatarConfig()
-    func saveAvatar(_ c: AvatarConfig) {
-        avatarConfig = c
-        UserDefaults.standard.set(c.json, forKey: "avatarConfig")
-        uploadPresence(force: true)
-    }
     @Published var partnerTimeZone: TimeZone? = nil
     private var partnerTZKey = ""
     @Published var serverFriends: [FriendInfo] = []
@@ -882,7 +864,7 @@ struct PresenceInfo: Codable {
     var locked: Bool?; var lastUnlockAt: Double?; var lastLockAt: Double?
     var status: String?; var updatedAt: Double?; var homeLat: Double?; var homeLon: Double?
     var companyLat: Double?; var companyLon: Double?; var schoolLat: Double?; var schoolLon: Double?
-    var deviceModel: String?; var systemVersion: String?; var storageFree: String?; var avatar: String?
+    var deviceModel: String?; var systemVersion: String?; var storageFree: String?
 }
 struct FriendInfo: Codable, Identifiable {
     var id: Int; var name: String; var code: String
@@ -895,7 +877,6 @@ struct MeResponse: Codable {
     var friends: [FriendInfo]; var couplePending: [CouplePending]
     var groups: [GroupInfo]?
     var ring: RingInfo?
-    var call: IncomingCall?
 }
 struct RingInfo: Codable { var fromId: Int; var fromName: String; var at: Double }
 struct AuthResponse: Codable { var token: String; var id: Int; var name: String; var code: String }
@@ -995,7 +976,6 @@ extension DeviceState {
                 self.couplePending = r.couplePending
                 self.groups = r.groups ?? []
                 self.handleRing(r.ring)
-                if let c = r.call, c.at != self.incomingCall?.at { self.incomingCall = c }
                 self.checkPartnerAlerts()
                 self.syncWidgetData()
                 self.loadPartnerTimeZone()
@@ -1036,16 +1016,6 @@ extension DeviceState {
         do { let _: R = try await api("/api/ring", method: "POST", body: ["toId": toId]); return true }
         catch { return false }
     }
-    func sendSignal(toId: Int, text: String) async -> Bool {
-        struct R: Decodable { var ok: Bool }
-        do { let _: R = try await api("/api/signal", method: "POST",
-                                       body: ["toId": toId, "text": text]); return true }
-        catch { return false }
-    }
-    func fetchSignals(since: Double) async -> [SignalDTO] {
-        do { let r: SignalsResponse = try await api("/api/signal?since=\(Int(since))")
-             return r.signals } catch { return [] }
-    }
     func uploadPresence(force: Bool) {
         guard token != nil else { return }
         if !force, let last = lastPresenceUpload,
@@ -1055,7 +1025,7 @@ extension DeviceState {
             "place": placeName, "charging": charging, "network": network,
             "locked": lastLockState ?? !UIApplication.shared.isProtectedDataAvailable,
             "status": displayStatus, "visibility": visibility,
-            "deviceModel": deviceModelText, "avatar": avatarConfig.json,
+            "deviceModel": deviceModelText,
         ]
         if let loc = location { body["lat"] = loc.coordinate.latitude; body["lon"] = loc.coordinate.longitude }
         if let battery = battery { body["battery"] = battery }
@@ -1258,12 +1228,7 @@ extension DeviceState {
         guard let loc = location, let p = partner?.presence,
               let lat = p.lat, let lon = p.lon else { return nil }
         let d = loc.distance(from: CLLocation(latitude: lat, longitude: lon))
-        var text = d < 1000 ? "相距 \(Int(d)) 米" : String(format: "相距 %.1f 公里", d / 1000)
-        if let at = p.updatedAt {
-            let mins = Int(Date().timeIntervalSince1970 - at / 1000) / 60
-            if mins >= 5 { text += " · 对方位置\(mins)分钟前" }
-        }
-        return text
+        return d < 1000 ? "相距 \(Int(d)) 米" : String(format: "相距 %.1f 公里", d / 1000)
     }
     var partnerHomeText: String {
         guard let p = partner?.presence, let lat = p.lat, let lon = p.lon,
@@ -1292,10 +1257,7 @@ struct RootView: View {
             }
             .tint(pink)
         }
-        .onAppear { device.requestLocation(); device.refreshBattery(); device.checkUpdate() }
-        .sheet(item: $device.incomingCall) { call in
-            IncomingCallPage(device: device, call: call)
-        }
+        .onAppear { device.requestLocation(); device.refreshBattery() }
     }
 }
 
@@ -1392,17 +1354,12 @@ struct MapPage: View {
     @State private var showSettings = false
     @State private var satellite = false
     @State private var showPartnerCard = false
-    @State private var tappedFriend: FriendInfo? = nil
     @State private var showMyCard = false
     @AppStorage("nightMapOn") private var nightMapOn = true
     @State private var showWatch = false
     @State private var showVideoCall = false
     @State private var showARFind = false
     @State private var showFindPhone = false
-    @State private var callMode: String? = nil
-    @State private var showAvatarCreator = false
-    @State private var showDiscover = false
-    @State private var showShareParse = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -1411,8 +1368,8 @@ struct MapPage: View {
                 span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)))
         }
     }
-    func personBubble(initial: String, label: String, color: Color, action: String = "", avatar: AvatarConfig? = nil) -> some View {
-        MapCharacterView(initial: initial, label: label, color: color, action: action, avatar: avatar)
+    func personBubble(initial: String, label: String, color: Color, action: String = "") -> some View {
+        MapCharacterView(initial: initial, label: label, color: color, action: action)
     }
     func mapAction(status: String?, charging: Bool?, speedKmh: Int = 0) -> String {
         if status == "开车中" { return "car" }
@@ -1434,7 +1391,7 @@ struct MapPage: View {
                                 label: "我" + (device.battery.map { " \($0)%" } ?? "")
                                     + (device.displayStatus != "无" ? " · \(device.displayStatus)" : ""),
                                 color: pink,
-                                action: mapAction(status: device.displayStatus, charging: device.charging, speedKmh: device.speedKmh), avatar: device.avatarConfig)
+                                action: mapAction(status: device.displayStatus, charging: device.charging, speedKmh: device.speedKmh))
                                 .onTapGesture { zoom(to: loc.coordinate); showMyCard = true }
                         }
                     }
@@ -1446,7 +1403,7 @@ struct MapPage: View {
                                 label: partner.name + (pp.battery.map { " \($0)%" } ?? "")
                                     + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
                                 color: Color(red: 0.45, green: 0.85, blue: 0.55),
-                                action: mapAction(status: pp.status, charging: pp.charging), avatar: AvatarConfig.from(json: pp.avatar))
+                                action: mapAction(status: pp.status, charging: pp.charging))
                                 .onTapGesture { zoom(to: coord); showPartnerCard = true }
                         }
                     }
@@ -1458,8 +1415,8 @@ struct MapPage: View {
                                     label: f.name + (pp.battery.map { " \($0)%" } ?? "")
                                         + ((pp.status ?? "无") != "无" ? " · \(pp.status!)" : ""),
                                     color: Color(red: 0.35, green: 0.65, blue: 0.95),
-                                    action: mapAction(status: pp.status, charging: pp.charging), avatar: AvatarConfig.from(json: pp.avatar))
-                                    .onTapGesture { zoom(to: coord); tappedFriend = f }
+                                    action: mapAction(status: pp.status, charging: pp.charging))
+                                    .onTapGesture { zoom(to: coord) }
                             }
                         }
                     }
@@ -1478,14 +1435,6 @@ struct MapPage: View {
                 }
                 VStack(spacing: 0) {
                     header
-                    if let updateURL = device.updateURL, let url = URL(string: updateURL) {
-                        Link(destination: url) {
-                            Label("有新版本，点这里更新", systemImage: "arrow.down.circle.fill")
-                                .font(.subheadline.bold()).foregroundColor(.white)
-                                .frame(maxWidth: .infinity).padding(.vertical, 10)
-                                .background(pink).clipShape(Capsule())
-                        }.padding(.horizontal, 12).padding(.top, 8)
-                    }
                     if device.authStatus != .authorizedAlways || !device.preciseLocation {
                         permissionBanner
                     }
@@ -1549,19 +1498,11 @@ struct MapPage: View {
             .sheet(isPresented: $showTrack) { TrackPage(device: device) }
             .sheet(isPresented: $showSettings) { SettingsPage(device: device) }
             .sheet(isPresented: $showPartnerCard) { PartnerCardPage(device: device) }
-            .sheet(item: $tappedFriend) { f in FriendCardPage(device: device, friend: f) }
             .sheet(isPresented: $showMyCard) { MyCardPage(device: device) }
             .sheet(isPresented: $showWatch) { WatchTogetherPage(device: device) }
             .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
             .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
             .sheet(isPresented: $showFindPhone) { FindPhonePage(device: device) }
-            .sheet(isPresented: $showAvatarCreator) { AvatarCreatorPage(device: device) }
-            .sheet(isPresented: $showDiscover) { DiscoverPage(device: device) }
-            .sheet(isPresented: $showShareParse) { ShareParsePage() }
-            .sheet(item: Binding(get: { callMode.map { CallModeItem(mode: $0) } },
-                                 set: { if $0 == nil { callMode = nil } })) { item in
-                CallPickerPage(device: device, mode: item.mode)
-            }
         }
     }
 
@@ -1654,7 +1595,7 @@ struct MapPage: View {
         if device.displayStatus != "无" { parts.append(device.displayStatus) }
         return parts.isEmpty ? "定位中" : parts.joined(separator: " · ")
     }
-    var batteryText: String { device.battery.map { "约\($0)%" } ?? "—" }
+    var batteryText: String { device.battery.map { "\($0)%" } ?? "—" }
     var stepsText: String { device.stepsToday.map { "\($0) 步" } ?? "暂无" }
 
     var sheet: some View {
@@ -1752,21 +1693,21 @@ struct MapPage: View {
                         }.buttonStyle(PressStyle())
                     }
                     HStack(spacing: 10) {
+                        bigButton("语音通话", "phone.fill") { showBindPage = true }
+                        bigButton("视频通话", "video.fill") {
+                            if device.isBound { showVideoCall = true } else { showBindPage = true }
+                        }
+                    }
+                    HStack(spacing: 10) {
                         bigButton("AR找人", "camera.viewfinder") { showARFind = true }
                         if device.isBound {
                             bigButton("一起看视频", "play.rectangle.fill") { showWatch = true }
                         }
                     }
-HStack(spacing: 10) {
-                        bigButton("捏小人", "person.crop.circle.badge.plus") { showAvatarCreator = true }
-                        bigButton("发现", "safari.fill") { showDiscover = true }
-                    }
-                    HStack(spacing: 10) {
-                        bigButton("分享解析", "link.circle.fill") { showShareParse = true }
-                    }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
-                                                ShareLink(item: device.emergencyText) {
+                        smallButton("找对方手机", "bell.and.waves.left.and.right.fill") { showFindPhone = true }
+                        ShareLink(item: device.emergencyText) {
                             Label("紧急求助", systemImage: "sos.circle.fill")
                                 .font(.subheadline.bold())
                                 .frame(maxWidth: .infinity).padding(.vertical, 12)
@@ -2645,13 +2586,6 @@ struct ChatPage: View {
                 PhotosPicker(selection: $pickerItem, matching: .images) {
                     Image(systemName: "photo").font(.title2).foregroundColor(pink)
                 }
-                Button {
-                    device.burnOn.toggle()
-                    UserDefaults.standard.set(device.burnOn, forKey: "burnOn")
-                } label: {
-                    Image(systemName: "flame.fill").font(.title2)
-                        .foregroundColor(device.burnOn ? .orange : .gray)
-                }
                 TextField("发消息给\(otherName)", text: $draft)
                     .textFieldStyle(.roundedBorder)
                 Button("发送") { send() }
@@ -2740,7 +2674,7 @@ struct AccountPage: View {
                     if mode == "注册" {
                         TextField("你的名字", text: $name)
                     } else {
-                        TextField("佘号", text: $code).keyboardType(.numberPad)
+                        TextField("佘号", text: $code)
                             .textInputAutocapitalization(.characters)
                     }
                     SecureField("密码（至少 4 位）", text: $password)
@@ -2880,7 +2814,7 @@ struct AddFriendPage: View {
                 }
             } else {
                 Section("好友的佘号") {
-                    TextField("填对方的佘号", text: $code).keyboardType(.numberPad)
+                    TextField("填对方的佘号", text: $code)
                         .textInputAutocapitalization(.characters)
                     if let account = device.account {
                     }
@@ -3630,13 +3564,6 @@ struct GroupChatPage: View {
                 PhotosPicker(selection: $pickerItem, matching: .images) {
                     Image(systemName: "photo").font(.title2).foregroundColor(pink)
                 }
-                Button {
-                    device.burnOn.toggle()
-                    UserDefaults.standard.set(device.burnOn, forKey: "burnOn")
-                } label: {
-                    Image(systemName: "flame.fill").font(.title2)
-                        .foregroundColor(device.burnOn ? .orange : .gray)
-                }
                 TextField("发消息到\(group.name)", text: $draft)
                     .textFieldStyle(.roundedBorder)
                 Button("发送") {
@@ -3740,7 +3667,6 @@ struct PartnerCardPage: View {
                                     .foregroundColor(.white).clipShape(Capsule())
                             }.buttonStyle(PressStyle())
                         }
-                        PersonActionButtons(device: device, peerId: partner.id, peerName: partner.name)
                         VStack(alignment: .leading, spacing: 8) {
                             Text("共同好友").font(.headline)
                             Text(common.isEmpty ? "暂无" : common.map { $0.name }.joined(separator: "、"))
@@ -4036,7 +3962,6 @@ struct MapCharacterView: View {
     var label: String
     var color: Color
     var action: String
-    var avatar: AvatarConfig? = nil
     @State private var bob = false
     var badge: (icon: String, color: Color)? {
         switch action {
@@ -4052,18 +3977,15 @@ struct MapCharacterView: View {
         VStack(spacing: 2) {
             ZStack(alignment: .topTrailing) {
                 VStack(spacing: 0) {
-                    if let avatar = avatar {
-                        AvatarView(config: avatar, height: 56)
-                    } else {
-                        ZStack {
-                            Circle().fill(color).frame(width: 34, height: 34)
-                                .overlay(Circle().stroke(.white, lineWidth: 2.5))
-                            Text(initial).font(.subheadline.bold()).foregroundColor(.white)
-                        }
-                        Capsule().fill(color.opacity(0.85)).frame(width: 22, height: 12)
-                            .overlay(Capsule().stroke(.white, lineWidth: 2))
-                            .offset(y: -4)
+                    ZStack {
+                        Circle().fill(color).frame(width: 34, height: 34)
+                            .overlay(Circle().stroke(.white, lineWidth: 2.5))
+                        Text(initial).font(.subheadline.bold()).foregroundColor(.white)
                     }
+                    // little body
+                    Capsule().fill(color.opacity(0.85)).frame(width: 22, height: 12)
+                        .overlay(Capsule().stroke(.white, lineWidth: 2))
+                        .offset(y: -4)
                     if action == "car" {
                         Image(systemName: "car.fill").font(.system(size: 20))
                             .foregroundColor(pink)
@@ -4130,119 +4052,6 @@ struct MyCardPage: View {
             .background(pageBg)
             .navigationTitle("我的资料卡")
             .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-}
-
-struct CallModeItem: Identifiable { var mode: String; var id: String { mode } }
-
-struct IncomingCallPage: View {
-    @ObservedObject var device: DeviceState
-    var call: IncomingCall
-    @Environment(\.dismiss) private var dismiss
-    @State private var accepted = false
-    var body: some View {
-        if accepted {
-            CallPage(device: device, peerId: call.fromId, peerName: call.fromName,
-                     video: call.video || call.screen, isCaller: false, screen: call.screen)
-        } else {
-            VStack(spacing: 18) {
-                ZStack {
-                    Circle().fill(pink).frame(width: 110, height: 110)
-                    Text(String(call.fromName.prefix(1))).font(.largeTitle.bold()).foregroundColor(.white)
-                }
-                Text(call.fromName).font(.title2.bold())
-                Text(call.screen ? "邀请你屏幕共享" : call.video ? "邀请你视频通话" : "邀请你语音通话")
-                    .foregroundColor(.secondary)
-                HStack(spacing: 16) {
-                    Button {
-                        Task { _ = await device.sendSignal(toId: call.fromId, text: "{\"type\":\"decline\"}") }
-                        device.incomingCall = nil; dismiss()
-                    } label: {
-                        Label("拒绝", systemImage: "phone.down.fill").font(.headline)
-                            .frame(maxWidth: .infinity).padding(.vertical, 15)
-                            .background(Color.red).foregroundColor(.white).clipShape(Capsule())
-                    }
-                    Button { accepted = true } label: {
-                        Label("接听", systemImage: "phone.fill").font(.headline)
-                            .frame(maxWidth: .infinity).padding(.vertical, 15)
-                            .background(Color.green).foregroundColor(.white).clipShape(Capsule())
-                    }
-                }.padding(.horizontal, 24)
-            }.padding(24)
-        }
-    }
-}
-
-struct PersonActionButtons: View {
-    @ObservedObject var device: DeviceState
-    var peerId: Int
-    var peerName: String
-    @State private var callMode: String? = nil
-    @State private var ringSent = false
-    var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                actionButton("语音通话", "phone.fill") { callMode = "voice" }
-                actionButton("视频通话", "video.fill") { callMode = "video" }
-            }
-            HStack(spacing: 10) {
-                actionButton("屏幕共享", "rectangle.on.rectangle") { callMode = "screen" }
-                actionButton(ringSent ? "已响铃" : "找对方手机",
-                             "bell.and.waves.left.and.right.fill") {
-                    Task { if await device.ringPhone(toId: peerId) { ringSent = true } }
-                }
-            }
-        }
-        .fullScreenCover(item: Binding(
-            get: { callMode.map { CallModeItem(mode: $0) } },
-            set: { if $0 == nil { callMode = nil } })) { item in
-            CallPage(device: device, peerId: peerId, peerName: peerName,
-                     video: item.mode == "video", isCaller: true, screen: item.mode == "screen")
-        }
-    }
-    func actionButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon).font(.headline)
-                .frame(maxWidth: .infinity).padding(.vertical, 14)
-                .background(pink).foregroundColor(.white).clipShape(Capsule())
-        }.buttonStyle(PressStyle())
-    }
-}
-
-struct FriendCardPage: View {
-    @ObservedObject var device: DeviceState
-    var friend: FriendInfo
-    @Environment(\.dismiss) private var dismiss
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    if let avatar = AvatarConfig.from(json: friend.presence?.avatar) {
-                        AvatarView(config: avatar, height: 150)
-                    } else {
-                        ZStack {
-                            Circle().fill(Color(red: 0.35, green: 0.65, blue: 0.95))
-                                .frame(width: 110, height: 110)
-                            Text(String(friend.name.prefix(1)))
-                                .font(.system(size: 46, weight: .bold)).foregroundColor(.white)
-                        }
-                    }
-                    Text(friend.name).font(.title.bold())
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                        infoCard("在哪", friend.presence?.place ?? "暂无")
-                        infoCard("电量", friend.presence?.battery.map { "约\($0)%" } ?? "暂无")
-                        infoCard("步数", friend.presence?.steps.map { "\($0) 步" } ?? "暂无")
-                        infoCard("状态", friend.presence?.status ?? "暂无")
-                        infoCard("手机型号", friend.presence?.deviceModel ?? "暂无")
-                    }
-                    PersonActionButtons(device: device, peerId: friend.id, peerName: friend.name)
-                }.padding(20)
-            }
-            .background(pageBg)
-            .navigationTitle("好友资料")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
         }
     }
 }

@@ -3,10 +3,6 @@ options:
   bundleIdPrefix: com.nanxi
   deploymentTarget:
     iOS: "17.0"
-packages:
-  WebRTC:
-    url: https://github.com/stasel/WebRTC
-    from: 159.0.0
 targets:
   ZaiYiQi:
     type: application
@@ -43,7 +39,6 @@ targets:
     dependencies:
       - target: SheWidget
         embed: true
-      - package: WebRTC
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.nanxi.zaiyiqi
