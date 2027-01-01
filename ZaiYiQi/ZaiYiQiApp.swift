@@ -95,6 +95,9 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         monitor.start(queue: DispatchQueue(label: "net"))
         NotificationCenter.default.addObserver(self, selector: #selector(deviceUnlocked),
             name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(deviceLocked),
+            name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
+        startLockStateWatch()
         loadStored()
         addEvent(icon: "app.badge", title: "打开了佘", detail: "本机记录")
         requestSleep()
@@ -186,12 +189,47 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
         return f.string(from: day)
     }
-    @objc private func deviceUnlocked() {
-        let key = dayKey(Date())
-        unlockCounts[key, default: 0] += 1
-        UserDefaults.standard.set(unlockCounts, forKey: "unlockCounts")
-        addEvent(icon: "lock.open.fill", title: "解锁了手机", detail: "本机记录")
+    // Lock/unlock recorded on this phone only, while the app is alive.
+    // If the system kills the app, lock/unlock during that time cannot be
+    // recorded and is never invented. Two signals feed one deduped path:
+    // protected-data notifications + the springboard lockstate notify.
+    private var lastLockState: Bool? = nil   // true = locked
+    private var lastLockEventAt: Date? = nil
+    private var lockNotifyToken: Int32 = 0
+    private var lockStateSynced = false
+    private func startLockStateWatch() {
+        var token: Int32 = 0
+        let status = notify_register_dispatch("com.apple.springboard.lockstate",
+                                              &token, DispatchQueue.main) { [weak self] t in
+            var state: UInt64 = 0
+            notify_get_state(t, &state)
+            guard let self = self else { return }
+            if !self.lockStateSynced {   // first callback is just current state
+                self.lockStateSynced = true
+                self.lastLockState = state != 0
+                return
+            }
+            self.lockStateChanged(locked: state != 0)
+        }
+        if status == 0 { lockNotifyToken = token }
     }
+    private func lockStateChanged(locked: Bool) {
+        if lastLockState == locked { return }
+        if let last = lastLockEventAt, Date().timeIntervalSince(last) < 2,
+           lastLockState != nil { return }
+        lastLockState = locked
+        lastLockEventAt = Date()
+        if locked {
+            addEvent(icon: "lock.fill", title: "锁屏了", detail: "本机记录 · 关闭屏幕")
+        } else {
+            let key = dayKey(Date())
+            unlockCounts[key, default: 0] += 1
+            UserDefaults.standard.set(unlockCounts, forKey: "unlockCounts")
+            addEvent(icon: "lock.open.fill", title: "解锁了手机", detail: "本机记录 · 打开屏幕")
+        }
+    }
+    @objc private func deviceUnlocked() { lockStateChanged(locked: false) }
+    @objc private func deviceLocked() { lockStateChanged(locked: true) }
     func unlockText(on day: Date) -> String {
         if let start = UserDefaults.standard.object(forKey: "unlockRecordStart") as? Date,
            Calendar.current.startOfDay(for: day) < Calendar.current.startOfDay(for: start) {
@@ -871,7 +909,9 @@ struct FeedPage: View {
     @State private var who = "我的"
     @State private var day = Calendar.current.startOfDay(for: Date())
     var dayEvents: [OwnEvent] {
-        device.events.filter { Calendar.current.isDate($0.date, inSameDayAs: day) }
+        device.events
+            .filter { Calendar.current.isDate($0.date, inSameDayAs: day) }
+            .sorted { $0.date > $1.date }
     }
     var body: some View {
         NavigationStack {
@@ -882,6 +922,8 @@ struct FeedPage: View {
                         NotBoundView(what: "动态")
                     } else {
                         DateStrip(selected: $day)
+                        Text("本机自记：解锁、锁屏、打开佘、充电、到达。软件被系统关掉期间的锁屏/解锁记不到，不会补编。")
+                            .font(.caption).foregroundColor(.secondary)
                         if dayEvents.isEmpty {
                             EmptyState(icon: "clock", text: "这天暂无记录")
                         }
