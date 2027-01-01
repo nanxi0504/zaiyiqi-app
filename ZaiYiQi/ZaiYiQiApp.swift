@@ -3,10 +3,8 @@ import MapKit
 import CoreLocation
 import CoreMotion
 import Network
-import HealthKit
 import UIKit
 import AVFoundation
-import ActivityKit
 import UserNotifications
 import PhotosUI
 import Speech
@@ -44,6 +42,7 @@ struct TrackPoint: Codable {
 
 final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var location: CLLocation?
+    @Published var headingDegrees: Double? = nil  // compass heading for AR find
     @Published var placeName: String = "定位中"
     @Published var authStatus: CLAuthorizationStatus = .notDetermined
     @Published var battery: Int? = nil          // nil = unknown, never guessed
@@ -185,7 +184,6 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let pedometer = CMPedometer()
     private let activityManager = CMMotionActivityManager()
     private let monitor = NWPathMonitor()
-    private let healthStore = HKHealthStore()
     private var automotive = false
     private var sustainedFast = false
     private var fastSince: Date? = nil
@@ -202,6 +200,8 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         manager.allowsBackgroundLocationUpdates = true
         manager.pausesLocationUpdatesAutomatically = false
         manager.showsBackgroundLocationIndicator = false
+        manager.headingFilter = 1
+        if CLLocationManager.headingAvailable() { manager.startUpdatingHeading() }
         preciseLocation = manager.accuracyAuthorization == .fullAccuracy
         authStatus = manager.authorizationStatus
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -397,41 +397,9 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         return "\(unlockCounts[dayKey(day)] ?? 0) 次"
     }
 
-    // MARK: sleep from HealthKit (real data only)
-    func requestSleep() {
-        guard HKHealthStore.isHealthDataAvailable(),
-              let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return }
-        healthStore.requestAuthorization(toShare: nil, read: [sleepType]) { [weak self] _, _ in
-            self?.loadSleep(on: Date()) { text in
-                DispatchQueue.main.async { self?.sleepText = text }
-            }
-        }
-    }
-    func loadSleep(on day: Date, completion: @escaping (String?) -> Void) {
-        guard HKHealthStore.isHealthDataAvailable(),
-              let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else {
-            completion(nil); return
-        }
-        let cal = Calendar.current
-        let start = cal.date(byAdding: .hour, value: -6, to: cal.startOfDay(for: day))!
-        let end = min(Date(), cal.date(byAdding: .hour, value: 12, to: cal.startOfDay(for: day))!)
-        guard end > start else { completion(nil); return }
-        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
-        let query = HKSampleQuery(sampleType: sleepType, predicate: predicate,
-                                  limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, _ in
-            var seconds: TimeInterval = 0
-            for sample in (samples as? [HKCategorySample]) ?? [] {
-                let v = HKCategoryValueSleepAnalysis(rawValue: sample.value)
-                if v == .asleepCore || v == .asleepDeep || v == .asleepREM || v == .asleepUnspecified {
-                    seconds += sample.endDate.timeIntervalSince(sample.startDate)
-                }
-            }
-            guard seconds > 0 else { completion(nil); return }
-            let mins = Int(seconds / 60)
-            completion(mins >= 60 ? "\(mins / 60) 小时 \(mins % 60) 分" : "\(mins) 分")
-        }
-        healthStore.execute(query)
-    }
+    // Sleep: HealthKit entitlement removed for self-sign install compatibility
+    func requestSleep() { sleepText = nil }
+    func loadSleep(on day: Date, completion: @escaping (String?) -> Void) { completion(nil) }
 
     var displayStatus: String { isDriving ? "开车中" : myStatus }
     func setStatus(_ status: String) {
@@ -480,19 +448,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         UserDefaults.standard.removeObject(forKey: kind + "Lon")
         uploadPresence(force: true)
     }
-    func syncWidgetData() {
-        let d = UserDefaults(suiteName: "group.com.nanxi.zaiyiqi")
-        d?.set(placeName, forKey: "widgetPlace")
-        d?.set(battery ?? -1, forKey: "widgetBattery")
-        d?.set(displayStatus, forKey: "widgetStatus")
-        if let partner = partner {
-            var line = "\(partner.name) · \(partnerScreenText)"
-            if let dist = partnerDistanceText { line += " · \(dist)" }
-            d?.set(line, forKey: "widgetPartner")
-        } else {
-            d?.removeObject(forKey: "widgetPartner")
-        }
-    }
+    func syncWidgetData() {}
     // Screen-on estimate from own lock/unlock records. iOS gives no real
     // screen time or other-app records; this is an estimate, labelled so.
     func screenEstimateText(events list: [OwnEvent], on day: Date) -> String {
@@ -675,6 +631,10 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
             reverseGeocode(loc)
             fetchWeather(loc)
         }
+    }
+    func locationManager(_ m: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        let h = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        if h >= 0 { headingDegrees = h }
     }
     func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
         authStatus = m.authorizationStatus
@@ -1196,6 +1156,7 @@ struct MapPage: View {
     @State private var showPartnerCard = false
     @State private var showWatch = false
     @State private var showVideoCall = false
+    @State private var showARFind = false
 
     // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
     func zoom(to coordinate: CLLocationCoordinate2D) {
@@ -1280,6 +1241,11 @@ struct MapPage: View {
                                 .frame(width: 52, height: 52).background(.white).clipShape(Circle())
                                 .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
                         }.buttonStyle(PressStyle())
+                        Button { showARFind = true } label: {
+                            Image(systemName: "camera.viewfinder").font(.title3).foregroundColor(pink)
+                                .frame(width: 52, height: 52).background(.white).clipShape(Circle())
+                                .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+                        }.buttonStyle(PressStyle())
                         Button { showSettings = true } label: {
                             Image(systemName: "gearshape.fill").font(.title3).foregroundColor(pink)
                                 .frame(width: 52, height: 52).background(.white).clipShape(Circle())
@@ -1326,6 +1292,7 @@ struct MapPage: View {
             .sheet(isPresented: $showPartnerCard) { PartnerCardPage(device: device) }
             .sheet(isPresented: $showWatch) { WatchTogetherPage(device: device) }
             .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
+            .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
         }
     }
 
@@ -1510,7 +1477,10 @@ struct MapPage: View {
                         }
                     }
                     if device.isBound {
-                        bigButton("一起看视频", "play.rectangle.fill") { showWatch = true }
+                        HStack(spacing: 10) {
+                            bigButton("AR找她", "camera.viewfinder") { showARFind = true }
+                            bigButton("一起看视频", "play.rectangle.fill") { showWatch = true }
+                        }
                     }
                     HStack(spacing: 10) {
                         smallButton("轨迹", "map.fill") { showTrack = true }
@@ -1546,6 +1516,197 @@ struct MapPage: View {
                 .frame(maxWidth: .infinity).padding(.vertical, 12)
                 .background(pink.opacity(0.12)).foregroundColor(pink).clipShape(Capsule())
         }.buttonStyle(PressStyle())
+    }
+}
+
+
+// MARK: - AR find partner: camera + floating avatar bubble + arrow to her bearing
+struct CameraPreview: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .black
+        let session = AVCaptureSession()
+        session.sessionPreset = .high
+        if let cam = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+           let input = try? AVCaptureDeviceInput(device: cam), session.canAddInput(input) {
+            session.addInput(input)
+        }
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        view.layer.addSublayer(layer)
+        context.coordinator.session = session
+        context.coordinator.layer = layer
+        DispatchQueue.global(qos: .userInitiated).async { session.startRunning() }
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.layer?.frame = view.bounds
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator {
+        var session: AVCaptureSession?
+        var layer: AVCaptureVideoPreviewLayer?
+        deinit { session?.stopRunning() }
+    }
+}
+
+struct ARFindPage: View {
+    @ObservedObject var device: DeviceState
+    @Environment(\.dismiss) private var dismiss
+    @State private var cameraOK = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+
+    var target: (name: String, coord: CLLocationCoordinate2D, battery: Int?, status: String?)? {
+        guard let partner = device.partner, let pp = partner.presence,
+              let lat = pp.lat, let lon = pp.lon else { return nil }
+        return (partner.name, CLLocationCoordinate2D(latitude: lat, longitude: lon), pp.battery, pp.status)
+    }
+    var distanceMeters: Double? {
+        guard let loc = device.location, let t = target else { return nil }
+        return loc.distance(from: CLLocation(latitude: t.coord.latitude, longitude: t.coord.longitude))
+    }
+    var distanceText: String {
+        guard let d = distanceMeters else { return "距离暂无" }
+        return d < 1000 ? "\(Int(d)) 米" : String(format: "%.1f 公里", d / 1000)
+    }
+    // Bearing from me to her, degrees clockwise from north.
+    var bearing: Double? {
+        guard let loc = device.location, let t = target else { return nil }
+        let lat1 = loc.coordinate.latitude * .pi / 180
+        let lat2 = t.coord.latitude * .pi / 180
+        let dLon = (t.coord.longitude - loc.coordinate.longitude) * .pi / 180
+        let y = sin(dLon) * cos(lat2)
+        let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        var deg = atan2(y, x) * 180 / .pi
+        if deg < 0 { deg += 360 }
+        return deg
+    }
+    // How far to turn: negative = she is to my left, positive = right.
+    var relativeBearing: Double? {
+        guard let b = bearing, let h = device.headingDegrees else { return nil }
+        var r = b - h
+        while r > 180 { r -= 360 }
+        while r < -180 { r += 360 }
+        return r
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                if cameraOK {
+                    CameraPreview().ignoresSafeArea()
+                } else {
+                    Color.black.ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        Image(systemName: "camera.fill").font(.largeTitle).foregroundColor(.white)
+                        Text("开相机才能 AR 找她").foregroundColor(.white).font(.headline)
+                        Button("开启相机") {
+                            AVCaptureDevice.requestAccess(for: .video) { ok in
+                                DispatchQueue.main.async { cameraOK = ok }
+                            }
+                        }.font(.headline).padding(.horizontal, 24).padding(.vertical, 12)
+                            .background(pink).foregroundColor(.white).clipShape(Capsule())
+                    }
+                }
+                if let t = target {
+                    // Floating avatar bubble: slides left/right with her real bearing.
+                    let rel = relativeBearing ?? 0
+                    let clamped = max(-70.0, min(70.0, rel))
+                    let xOff = CGFloat(clamped / 70.0) * (geo.size.width / 2 - 70)
+                    VStack(spacing: 6) {
+                        ZStack {
+                            Circle().fill(pink).frame(width: 84, height: 84)
+                                .overlay(Circle().stroke(.white, lineWidth: 4))
+                                .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+                            Image(systemName: "heart.fill").font(.title).foregroundColor(.white)
+                            Text(String(t.name.prefix(1))).font(.caption.bold())
+                                .foregroundColor(.white).offset(y: 26)
+                        }
+                        Text(distanceText).font(.headline.bold()).foregroundColor(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 5)
+                            .background(pink).clipShape(Capsule())
+                        Image(systemName: "arrowtriangle.down.fill")
+                            .foregroundColor(pink).font(.title3)
+                    }
+                    .position(x: geo.size.width / 2 + xOff, y: geo.size.height * 0.34)
+                    // Big arrow pointing the way to turn toward her.
+                    VStack {
+                        Spacer()
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 76)).foregroundColor(pink)
+                            .background(Circle().fill(.white).frame(width: 64, height: 64))
+                            .rotationEffect(.degrees(rel))
+                            .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+                        Text(abs(rel) < 15 ? "就在前方" : (rel > 0 ? "往右转" : "往左转"))
+                            .font(.headline.bold()).foregroundColor(.white)
+                            .padding(.horizontal, 14).padding(.vertical, 6)
+                            .background(Color.black.opacity(0.45)).clipShape(Capsule())
+                            .padding(.top, 8)
+                        Spacer().frame(height: 120)
+                    }
+                    // Bottom card: her name, battery, distance.
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Circle().fill(pink).frame(width: 52, height: 52)
+                                Text(String(t.name.prefix(1))).font(.headline.bold()).foregroundColor(.white)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(t.name).font(.title3.bold())
+                                Text([t.battery.map { "电量 \($0)%" },
+                                      (t.status ?? "无") != "无" ? t.status : nil,
+                                      device.partnerScreenText]
+                                     .compactMap { $0 }.joined(separator: " · "))
+                                    .font(.subheadline).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 3) {
+                                Text(distanceText).font(.title3.bold()).foregroundColor(pink)
+                                Text("相距").font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(16).background(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 24))
+                        .shadow(color: .black.opacity(0.25), radius: 14, y: 4)
+                        .padding(.horizontal, 14).padding(.bottom, 18)
+                    }
+                } else {
+                    VStack {
+                        Spacer()
+                        Text(device.partner == nil ? "还没绑定对方" : "对方位置暂无")
+                            .font(.headline.bold()).foregroundColor(.white)
+                            .padding(.horizontal, 18).padding(.vertical, 12)
+                            .background(Color.black.opacity(0.5)).clipShape(Capsule())
+                        Spacer().frame(height: 130)
+                    }
+                }
+                VStack {
+                    HStack {
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark").font(.headline.bold()).foregroundColor(.black)
+                                .frame(width: 44, height: 44).background(.white).clipShape(Circle())
+                                .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+                        }
+                        Spacer()
+                        Text("AR找她").font(.headline.bold()).foregroundColor(.white)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(Color.black.opacity(0.45)).clipShape(Capsule())
+                        Spacer()
+                        Color.clear.frame(width: 44, height: 44)
+                    }
+                    .padding(.horizontal, 16).padding(.top, 10)
+                    Spacer()
+                }
+            }
+        }
+        .onAppear {
+            if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .video) { ok in
+                    DispatchQueue.main.async { cameraOK = ok }
+                }
+            }
+            device.requestLocation()
+        }
     }
 }
 
@@ -2772,7 +2933,6 @@ struct SettingsPage: View {
     @Environment(\.dismiss) var dismiss
     @State private var showAnniversaryPicker = false
     @State private var anniversaryDraft = Date()
-    @State private var liveActivityOn = false
     @State private var appBgItem: PhotosPickerItem? = nil
     @State private var chatBgItem: PhotosPickerItem? = nil
     var body: some View {
@@ -2907,9 +3067,6 @@ struct SettingsPage: View {
                 }
                 Section("更多") {
                     NavigationLink("共享清单") { SharedListPage() }
-                    Button(liveActivityOn ? "关闭锁屏实时活动" : "开启锁屏实时活动") {
-                        toggleLiveActivity()
-                    }
                     NavigationLink("屏幕共享") { BindPage(device: device) }
                     NavigationLink("一起听歌") { BindPage(device: device) }
                 }
@@ -2965,36 +3122,6 @@ struct SettingsPage: View {
         }
     }
 
-    func toggleLiveActivity() {
-        if liveActivityOn {
-            liveActivityOn = false
-            Task {
-                for activity in Activity<SheActivityAttributes>.activities {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                }
-            }
-        } else {
-            let state = SheActivityAttributes.ContentState(
-                place: device.placeName,
-                battery: device.battery ?? -1,
-                status: device.displayStatus)
-            do {
-                _ = try Activity.request(attributes: SheActivityAttributes(),
-                                         content: ActivityContent(state: state, staleDate: nil))
-                liveActivityOn = true
-            } catch {
-                liveActivityOn = false
-            }
-        }
-    }
-}
-
-struct SheActivityAttributes: ActivityAttributes {
-    struct ContentState: Codable, Hashable {
-        var place: String
-        var battery: Int
-        var status: String
-    }
 }
 
 // MARK: - Friend groups: same map for all friends + group chat
