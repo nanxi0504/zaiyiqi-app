@@ -3,6 +3,7 @@ import MapKit
 import CoreLocation
 import CoreMotion
 import Network
+import UIKit
 
 let pink = Color(red: 1.0, green: 0.36, blue: 0.54)
 let mint = Color(red: 0.85, green: 0.96, blue: 0.88)
@@ -327,17 +328,71 @@ struct MapPage: View {
     @State private var showBindAlert = false
     @State private var showAnniversaryPicker = false
     @State private var anniversaryDraft = Date()
+    @State private var centeredOnce = false
+
+    // Tap any person on the map (me now; partner/friends once bound) to zoom to them.
+    func zoom(to coordinate: CLLocationCoordinate2D) {
+        withAnimation(.easeInOut(duration: 0.6)) {
+            camera = .region(MKCoordinateRegion(center: coordinate,
+                span: MKCoordinateSpan(latitudeDelta: 0.008, longitudeDelta: 0.008)))
+        }
+    }
+    func personBubble(initial: String, label: String, color: Color) -> some View {
+        VStack(spacing: 4) {
+            ZStack {
+                Circle().fill(color).frame(width: 56, height: 56)
+                    .overlay(Circle().stroke(.white, lineWidth: 3)).shadow(radius: 6)
+                Text(initial).font(.title3.bold()).foregroundColor(.white)
+            }
+            Text(label).font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
+                .background(.white).clipShape(Capsule()).shadow(radius: 3)
+        }
+    }
 
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottom) {
-                Map(position: $camera) { UserAnnotation() }
-                    .mapStyle(.standard)
-                    .mapControls { MapUserLocationButton() }
-                    .ignoresSafeArea(edges: .top)
+                Map(position: $camera) {
+                    UserAnnotation()
+                    if let loc = device.location {
+                        Annotation("我", coordinate: loc.coordinate) {
+                            personBubble(initial: "我",
+                                label: "我" + (device.battery.map { " \($0)%" } ?? ""),
+                                color: pink)
+                                .onTapGesture { zoom(to: loc.coordinate) }
+                        }
+                    }
+                }
+                .mapStyle(.standard)
+                .ignoresSafeArea(edges: .top)
+                .onChange(of: device.location?.coordinate.latitude) {
+                    if !centeredOnce, let loc = device.location {
+                        centeredOnce = true
+                        withAnimation(.easeInOut(duration: 0.6)) {
+                            camera = .region(MKCoordinateRegion(center: loc.coordinate,
+                                span: MKCoordinateSpan(latitudeDelta: 0.03, longitudeDelta: 0.03)))
+                        }
+                    }
+                }
                 VStack(spacing: 0) {
                     header
+                    if device.authStatus == .denied || device.authStatus == .restricted
+                        || device.authStatus == .notDetermined {
+                        permissionBanner
+                    }
                     Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            if let loc = device.location { zoom(to: loc.coordinate) }
+                            else { device.requestLocation() }
+                        } label: {
+                            Image(systemName: "location.fill").font(.title3).foregroundColor(pink)
+                                .frame(width: 52, height: 52).background(.white).clipShape(Circle())
+                                .shadow(color: .black.opacity(0.15), radius: 8, y: 3)
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.bottom, 12)
                     sheet
                 }
             }
@@ -364,6 +419,28 @@ struct MapPage: View {
                 }.padding(20).presentationDetents([.medium, .large])
             }
         }
+    }
+
+    var permissionBanner: some View {
+        Button {
+            if device.authStatus == .notDetermined { device.requestLocation() }
+            else if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "location.slash.fill")
+                Text(device.authStatus == .notDetermined
+                     ? "定位还没开启，点这里开启才能看到自己"
+                     : "定位权限没开，点这里去设置开启")
+                    .font(.subheadline.bold())
+                Spacer()
+                Image(systemName: "chevron.right")
+            }
+            .foregroundColor(.white).padding(14)
+            .background(pink).clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .padding(.horizontal, 12).padding(.top, 8)
     }
 
     var header: some View {
