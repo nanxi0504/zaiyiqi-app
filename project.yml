@@ -9,12 +9,6 @@ targets:
     platform: iOS
     sources:
       - ZaiYiQi
-    preBuildScripts:
-      - name: Typecheck diagnostics
-        script: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun swiftc -typecheck -parse-as-library -sdk "$SDK" -target arm64-apple-ios17.0 "$SRCROOT/ZaiYiQi/ZaiYiQiApp.swift" 2>&1 | head -n 60 | while IFS= read -r line; do echo "::error::$line"; done
-          true
     info:
       path: ZaiYiQi/Info.plist
       properties:

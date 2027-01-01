@@ -161,7 +161,7 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         pedometer.queryPedometerData(from: start, to: Date()) { [weak self] data, _ in
             DispatchQueue.main.async { self?.stepsToday = data?.numberOfSteps.intValue }
         }
-        pedometer.startPedometerUpdates(from: start) { [weak self] data, _ in
+        pedometer.startUpdates(from: start) { [weak self] data, _ in
             DispatchQueue.main.async { self?.stepsToday = data?.numberOfSteps.intValue }
         }
     }
