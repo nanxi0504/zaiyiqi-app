@@ -1502,7 +1502,7 @@ struct MapPage: View {
             .sheet(isPresented: $showWatch) { WatchTogetherPage(device: device) }
             .sheet(isPresented: $showVideoCall) { VideoCallPage(device: device) }
             .fullScreenCover(isPresented: $showARFind) { ARFindPage(device: device) }
-            .sheet(isPresented: $showFindPhone) { FindPhonePage(device: device) }
+            
         }
     }
 
@@ -1776,55 +1776,6 @@ struct CameraPreview: UIViewRepresentable {
     final class Coordinator {
         var session: AVCaptureSession?
         deinit { session?.stopRunning() }
-    }
-}
-
-struct FindPhonePage: View {
-    @ObservedObject var device: DeviceState
-    @Environment(\.dismiss) private var dismiss
-    @State private var sentTo: Int? = nil
-    var candidates: [(id: Int, name: String, isPartner: Bool)] {
-        var list: [(Int, String, Bool)] = []
-        if let partner = device.partner { list.append((partner.id, partner.name, true)) }
-        for f in device.serverFriends where f.status == "accepted" && f.id != device.partner?.id {
-            list.append((f.id, f.name, false))
-        }
-        return list
-    }
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if candidates.isEmpty {
-                        EmptyState(icon: "person.2", text: "暂无好友")
-                    }
-                    ForEach(candidates, id: \.id) { c in
-                        Button {
-                            Task { if await device.ringPhone(toId: c.id) { sentTo = c.id } }
-                        } label: {
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    Circle().fill(pink).frame(width: 52, height: 52)
-                                    Text(String(c.name.prefix(1))).font(.headline.bold()).foregroundColor(.white)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(c.name).font(.headline).foregroundColor(.primary)
-                                    Text(c.isPartner ? "情侣" : "好友").font(.caption).foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Label(sentTo == c.id ? "已响铃" : "响铃",
-                                      systemImage: "bell.and.waves.left.and.right.fill")
-                                    .font(.subheadline.bold()).foregroundColor(pink)
-                            }
-                            .padding(14).background(Color.gray.opacity(0.06))
-                            .clipShape(RoundedRectangle(cornerRadius: 20))
-                        }.buttonStyle(PressStyle())
-                    }
-                }.padding(16)
-            }
-            .navigationTitle("找对方手机")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
-        }
     }
 }
 
