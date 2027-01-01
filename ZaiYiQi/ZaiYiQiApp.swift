@@ -598,10 +598,9 @@ struct MapPage: View {
                             if device.isDriving { infoCard("车速", "\(device.speedKmh) km/h") }
                             infoCard("本次打开佘", timeText(device.openedAt))
                             infoCard("睡眠", device.sleepText ?? "暂无")
-                            infoCard("到家离家", device.homeStatus)
                         }
                         HStack(spacing: 10) {
-                            smallButton("把这里设为家", "house.fill") { device.setHomeHere() }
+                            smallButton("设置家的位置（绑定情侣后互看）", "house.fill") { device.setHomeHere() }
                             smallButton("纪念日 \(device.anniversaryText)", "heart.fill") {
                                 anniversaryDraft = device.anniversary ?? Date()
                                 showAnniversaryPicker = true
@@ -736,7 +735,6 @@ struct ReportPage: View {
                             infoCard("我在哪", device.placeName)
                             infoCard("解锁次数（本机记录）", device.unlockText(on: day))
                             infoCard("睡眠", daySleep ?? "暂无")
-                            infoCard("到家离家", device.homeStatus)
                         }
                         if daySleep == nil {
                             Text("睡眠暂无：在健康 App 里授权佘读取睡眠后，这里显示真实时长")
