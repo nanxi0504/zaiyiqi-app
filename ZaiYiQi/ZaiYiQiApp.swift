@@ -1667,9 +1667,9 @@ struct MapPage: View {
                             if device.isBound { showVideoCall = true } else { showBindPage = true }
                         }
                     }
-                    if device.isBound {
-                        HStack(spacing: 10) {
-                            bigButton("AR找她", "camera.viewfinder") { showARFind = true }
+                    HStack(spacing: 10) {
+                        bigButton("AR找人", "camera.viewfinder") { showARFind = true }
+                        if device.isBound {
                             bigButton("一起看视频", "play.rectangle.fill") { showWatch = true }
                         }
                     }
@@ -1745,11 +1745,24 @@ struct ARFindPage: View {
     @ObservedObject var device: DeviceState
     @Environment(\.dismiss) private var dismiss
     @State private var cameraOK = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+    @State private var selectedId: Int? = nil
 
+    // Anyone accepted: partner first, then friends. Pick who to find.
+    var candidates: [(id: Int, name: String, presence: PresenceInfo?)] {
+        var list: [(Int, String, PresenceInfo?)] = []
+        if let partner = device.partner { list.append((partner.id, partner.name, partner.presence)) }
+        for f in device.serverFriends where f.status == "accepted" && f.id != device.partner?.id {
+            list.append((f.id, f.name, f.presence))
+        }
+        return list
+    }
+    var selected: (id: Int, name: String, presence: PresenceInfo?)? {
+        candidates.first { $0.id == selectedId } ?? candidates.first
+    }
     var target: (name: String, coord: CLLocationCoordinate2D, battery: Int?, status: String?)? {
-        guard let partner = device.partner, let pp = partner.presence,
+        guard let sel = selected, let pp = sel.presence,
               let lat = pp.lat, let lon = pp.lon else { return nil }
-        return (partner.name, CLLocationCoordinate2D(latitude: lat, longitude: lon), pp.battery, pp.status)
+        return (sel.name, CLLocationCoordinate2D(latitude: lat, longitude: lon), pp.battery, pp.status)
     }
     var distanceMeters: Double? {
         guard let loc = device.location, let t = target else { return nil }
@@ -1789,7 +1802,7 @@ struct ARFindPage: View {
                     Color.black.ignoresSafeArea()
                     VStack(spacing: 12) {
                         Image(systemName: "camera.fill").font(.largeTitle).foregroundColor(.white)
-                        Text("开相机才能 AR 找她").foregroundColor(.white).font(.headline)
+                        Text("开相机才能 AR 找人").foregroundColor(.white).font(.headline)
                         Button("开启相机") {
                             AVCaptureDevice.requestAccess(for: .video) { ok in
                                 DispatchQueue.main.async { cameraOK = ok }
@@ -1846,7 +1859,7 @@ struct ARFindPage: View {
                                 Text(t.name).font(.title3.bold())
                                 Text([t.battery.map { "电量 \($0)%" },
                                       (t.status ?? "无") != "无" ? t.status : nil,
-                                      device.partnerScreenText]
+                                      (selected?.id == device.partner?.id ? device.partnerScreenText : nil)]
                                      .compactMap { $0 }.joined(separator: " · "))
                                     .font(.subheadline).foregroundColor(.secondary)
                             }
@@ -1864,7 +1877,7 @@ struct ARFindPage: View {
                 } else {
                     VStack {
                         Spacer()
-                        Text(device.partner == nil ? "还没绑定对方" : "对方位置暂无")
+                        Text(candidates.isEmpty ? "暂无好友" : "对方位置暂无")
                             .font(.headline.bold()).foregroundColor(.white)
                             .padding(.horizontal, 18).padding(.vertical, 12)
                             .background(Color.black.opacity(0.5)).clipShape(Capsule())
@@ -1879,13 +1892,27 @@ struct ARFindPage: View {
                                 .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
                         }
                         Spacer()
-                        Text("AR找她").font(.headline.bold()).foregroundColor(.white)
+                        Text("AR找人").font(.headline.bold()).foregroundColor(.white)
                             .padding(.horizontal, 14).padding(.vertical, 8)
                             .background(Color.black.opacity(0.45)).clipShape(Capsule())
                         Spacer()
                         Color.clear.frame(width: 44, height: 44)
                     }
                     .padding(.horizontal, 16).padding(.top, 10)
+                    if !candidates.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(candidates, id: \.id) { c in
+                                    Button { selectedId = c.id } label: {
+                                        Text(c.name).font(.subheadline.bold())
+                                            .padding(.horizontal, 16).padding(.vertical, 9)
+                                            .background((selected?.id == c.id) ? pink : Color.black.opacity(0.45))
+                                            .foregroundColor(.white).clipShape(Capsule())
+                                    }
+                                }
+                            }.padding(.horizontal, 16)
+                        }.padding(.top, 10)
+                    }
                     Spacer()
                 }
             }
