@@ -754,10 +754,10 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
             fastSince = nil
         }
         updateDriving()
+        fetchWeather(loc)
         if lastGeocoded == nil || loc.distance(from: lastGeocoded!) > 200 {
             lastGeocoded = loc
             reverseGeocode(loc)
-            fetchWeather(loc)
         }
     }
     func locationManager(_ m: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
@@ -785,25 +785,69 @@ final class DeviceState: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
     }
     private func fetchWeather(_ loc: CLLocation) {
-        if let last = lastWeatherFetch, Date().timeIntervalSince(last) < 1800 { return }
+        if let last = lastWeatherFetch, Date().timeIntervalSince(last) < 600 { return }
         lastWeatherFetch = Date()
-        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.coordinate.latitude)&longitude=\(loc.coordinate.longitude)&current=temperature_2m,weather_code")!
+        // US: NWS hourly forecast matches Apple Weather closely (rain shows as rain).
+        // Elsewhere / on failure: Open-Meteo with precipitation check.
+        var req = URLRequest(url: URL(string: "https://api.weather.gov/points/\(loc.coordinate.latitude),\(loc.coordinate.longitude)")!)
+        req.setValue("SheApp/2.0 (weather)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/geo+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self = self else { return }
+            let hourly = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String: Any]
+            let props = hourly?["properties"] as? [String: Any]
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let hourlyURL = props?["forecastHourly"] as? String,
+                  let url = URL(string: hourlyURL) else { self.fetchWeatherFallback(loc); return }
+            var r2 = URLRequest(url: url)
+            r2.setValue("SheApp/2.0 (weather)", forHTTPHeaderField: "User-Agent")
+            r2.setValue("application/geo+json", forHTTPHeaderField: "Accept")
+            URLSession.shared.dataTask(with: r2) { [weak self] data2, resp2, _ in
+                guard let self = self,
+                      (resp2 as? HTTPURLResponse)?.statusCode == 200,
+                      let json = (try? JSONSerialization.jsonObject(with: data2 ?? Data())) as? [String: Any],
+                      let periods = (json["properties"] as? [String: Any])?["periods"] as? [[String: Any]],
+                      let first = periods.first,
+                      let tempF = first["temperature"] as? Double,
+                      let short = first["shortForecast"] as? String else { self?.fetchWeatherFallback(loc); return }
+                let low = short.lowercased()
+                let desc: String
+                if low.contains("thunder") { desc = "雷雨" }
+                else if low.contains("snow") || low.contains("sleet") || low.contains("ice") { desc = "雪" }
+                else if low.contains("rain") || low.contains("shower") || low.contains("drizzle") { desc = "雨" }
+                else if low.contains("fog") { desc = "雾" }
+                else if low.contains("sunny") || low.contains("clear") { desc = "晴" }
+                else if low.contains("cloud") || low.contains("overcast") { desc = low.contains("mostly") || low.contains("partly") ? "多云" : "阴" }
+                else { desc = "多云" }
+                let tempC = (tempF - 32) * 5 / 9
+                DispatchQueue.main.async { self.weatherText = "\(desc) \(Int(tempC.rounded()))°" }
+            }.resume()
+        }.resume()
+    }
+    private func fetchWeatherFallback(_ loc: CLLocation) {
+        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(loc.coordinate.latitude)&longitude=\(loc.coordinate.longitude)&current=temperature_2m,weather_code,precipitation,rain,showers&timezone=auto")!
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let data = data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let current = json["current"] as? [String: Any],
                   let temp = current["temperature_2m"] as? Double,
                   let code = current["weather_code"] as? Int else { return }
+            let precip = (current["precipitation"] as? Double) ?? 0
+            let rain = (current["rain"] as? Double) ?? 0
+            let showers = (current["showers"] as? Double) ?? 0
             let desc: String
-            switch code {
-            case 0: desc = "晴"
-            case 1, 2: desc = "多云"
-            case 3: desc = "阴"
-            case 45, 48: desc = "雾"
-            case 51...67, 80...82: desc = "雨"
-            case 71...77, 85, 86: desc = "雪"
-            case 95...99: desc = "雷雨"
-            default: desc = "—"
+            if precip > 0 || rain > 0 || showers > 0 { desc = "雨" }
+            else {
+                switch code {
+                case 0: desc = "晴"
+                case 1, 2: desc = "多云"
+                case 3: desc = "阴"
+                case 45, 48: desc = "雾"
+                case 51...67, 80...82: desc = "雨"
+                case 71...77, 85, 86: desc = "雪"
+                case 95...99: desc = "雷雨"
+                default: desc = "多云"
+                }
             }
             DispatchQueue.main.async { self?.weatherText = "\(desc) \(Int(temp.rounded()))°" }
         }.resume()
@@ -1396,6 +1440,7 @@ struct MapPage: View {
                     }
                     .padding(.horizontal, 16).padding(.bottom, 12)
                     sheet
+                        .padding(.bottom, 96)
                 }
             }
             .navigationBarHidden(true)
